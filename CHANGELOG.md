@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, sound returns right after the audio server restarts, instead of up to a second or two later,
+  and devices that appear later connect at once with Bubbleton in the tray.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed

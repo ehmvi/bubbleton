@@ -125,8 +125,14 @@ pub struct State {
     notice: Option<String>,
     /// Status text of a failed session save, until one works.
     save_error: Option<String>,
-    /// The last audio start failed for want of a server: when it was last looked for.
-    no_server: Option<Instant>,
+    /// Audio is down for want of a server or a device, and starts again when this says so.
+    wait: Option<crate::audio::Wait>,
+    /// The main devices of the backend that ran last, for the next `wait`.
+    #[cfg(target_os = "linux")]
+    mains: crate::audio::Mains,
+    /// When a `wait` last led to a start.
+    #[cfg(target_os = "linux")]
+    retried: Option<Instant>,
     /// Ids of strips removed since the engine last installed the strip list. `ops` hands none
     /// of them to a new strip until then: `Engine::install` would carry the removed strip's
     /// ramps, held notes and loudness to it, and the prune of maps and sidechain sources in
@@ -168,6 +174,9 @@ pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
         }
     }
 }
+
+/// How the status about ticked MIDI inputs that are not connected starts.
+const MIDI_ERROR: &str = "MIDI input unavailable: ";
 
 /// Quiet time after a change before the session is saved.
 const SAVE_DIRTY: Duration = Duration::from_secs(2);
@@ -529,23 +538,23 @@ impl App {
     pub(super) fn tick_before_ui(&mut self) {
         self.core.ticks += 1;
         self.poll_loader();
+        #[cfg(target_os = "linux")]
+        if self.audio.as_ref().is_some_and(|a| a.server_lost()) {
+            // Trying now could block on a server that is just coming back.
+            self.stop_audio();
+            self.audio_failed(crate::audio::NO_SERVER.into());
+        }
         if self.audio.as_ref().is_some_and(|a| a.restart_wanted()) {
             self.restart_audio();
         }
-        // The server went away (or never ran): start again once it is back (linux-platform:
-        // a server restart asks for an audio restart). Looked for once a second.
-        if self.audio.is_none()
-            && self
-                .core
-                .no_server
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            self.core.no_server = Some(Instant::now());
-            // A server that has no playback device yet (a session manager still starting)
-            // would fail again with "No output device": wait for a device.
-            if crate::audio::server_reachable() && !crate::audio::devices(false).is_empty() {
-                self.restart_audio();
+        // The server went away (or never ran), or had no playback device yet (a session manager
+        // still starting): start again once it is back.
+        if self.core.wait.as_ref().is_some_and(|w| w.ready()) {
+            #[cfg(target_os = "linux")]
+            {
+                self.core.retried = Some(Instant::now());
             }
+            self.restart_audio();
         }
         #[cfg(target_os = "linux")]
         if self.audio.as_mut().is_some_and(|a| a.follow_block()) {
@@ -561,6 +570,11 @@ impl App {
         if self.audio.as_ref().is_some_and(|a| a.devices_changed()) {
             self.core.extra = None;
             self.need_rebuild = true;
+            // The backend links a ticked MIDI input that appears later: say so.
+            #[cfg(target_os = "linux")]
+            if self.status.starts_with(MIDI_ERROR) {
+                self.reopen_midi();
+            }
         }
         self.poll_scan();
         self.midi_tick();
@@ -817,14 +831,9 @@ impl App {
     /// Stops audio, starts it again with `sess.audio`, prepares every device for the new rate
     /// and block size and rebuilds the engine. On failure: status "Audio device error: ...".
     pub fn restart_audio(&mut self) {
-        let (sr, block) = self.rate_block();
-        // Empty the engine first so no device is processed while it is prepared again.
-        self.engine.rebuild(Vec::new(), sr, block);
-        self.audio = None;
-        self.core.extra = None;
+        self.stop_audio();
         match Backend::start(&self.sess.audio, self.engine.clone(), self.midi.clone()) {
             Ok(b) => {
-                self.core.no_server = None;
                 // An error from an earlier failed start no longer holds.
                 if self.status.starts_with("Audio device error: ") {
                     self.status.clear();
@@ -841,14 +850,36 @@ impl App {
                 self.reopen_midi();
                 self.rebuild_engine();
             }
-            Err(e) => {
-                self.core.programs = programs::Programs::default();
-                // Both get better without the user: the server starts, or its devices appear.
-                self.core.no_server = (e == crate::audio::NO_SERVER || e == "No output device").then(Instant::now);
-                self.status = format!("Audio device error: {e}");
-                self.rebuild_engine();
-            }
+            Err(e) => self.audio_failed(e),
         }
+    }
+
+    fn stop_audio(&mut self) {
+        let (sr, block) = self.rate_block();
+        // Empty the engine first so no device is processed while it is prepared again.
+        self.engine.rebuild(Vec::new(), sr, block);
+        #[cfg(target_os = "linux")]
+        if let Some(b) = &self.audio {
+            self.core.mains = b.mains();
+        }
+        self.audio = None;
+        self.core.wait = None;
+        self.core.extra = None;
+    }
+
+    /// Goes on without audio, and waits for a server or a device when that is what is missing.
+    fn audio_failed(&mut self, e: String) {
+        self.core.programs = programs::Programs::default();
+        // Both get better without the user: the server starts, or its devices appear.
+        if e == crate::audio::NO_SERVER || e == "No output device" {
+            #[cfg(target_os = "linux")]
+            let wait = crate::audio::Wait::start(&self.sess.audio, &self.core.mains, self.core.retried);
+            #[cfg(target_os = "macos")]
+            let wait = crate::audio::Wait::start();
+            self.core.wait = Some(wait);
+        }
+        self.status = format!("Audio device error: {e}");
+        self.rebuild_engine();
     }
 
     /// Tells in the status that another program `changed` the buffer size, and takes that back
@@ -880,8 +911,8 @@ impl App {
         let Some(b) = self.audio.as_mut() else { return };
         let errs = b.set_midi_inputs(&self.sess.midi_in);
         if !errs.is_empty() {
-            self.status = format!("MIDI input unavailable: {}", errs.join(", "));
-        } else if self.status.starts_with("MIDI input unavailable: ") {
+            self.status = format!("{MIDI_ERROR}{}", errs.join(", "));
+        } else if self.status.starts_with(MIDI_ERROR) {
             self.status.clear();
         }
     }
@@ -1097,6 +1128,16 @@ impl App {
             crate::shell::STUCK.store(true, std::sync::atomic::Ordering::SeqCst);
             eprintln!(
                 "bubbleton: the audio server did not close the client within {} s; not waiting",
+                EXIT_AUDIO_WAIT.as_secs()
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(w) = self.core.wait.take()
+            && crate::util::run_bounded("audio wait", EXIT_AUDIO_WAIT, move || w.stop()).is_none()
+        {
+            crate::shell::STUCK.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!(
+                "bubbleton: the audio server did not answer within {} s; not waiting",
                 EXIT_AUDIO_WAIT.as_secs()
             );
         }
@@ -2612,6 +2653,78 @@ mod tests {
         app.shutdown();
         drop(active);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Against a private server, with `PW_DIR` as for `tests/audio_server.rs`: what a hidden
+    /// mixer, which looks once a second by itself, has to be woken for. A device appears, the
+    /// server goes, the server is back with the devices that played. No tick finds anything
+    /// before its wake.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn server_events_wake_a_hidden_mixer() {
+        fn wait(what: &str, mut on: impl FnMut() -> bool) {
+            let t0 = Instant::now();
+            while !on() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let woken = |what: &str| wait(what, crate::shell::take_wake);
+        let dir = std::env::var("PW_DIR").expect("PW_DIR = the private-pipewire.sh folder");
+        let remote = std::env::var("PIPEWIRE_REMOTE").unwrap_or_default();
+        assert!(
+            remote.starts_with('/') && !remote.starts_with("/run/user/"),
+            "{remote:?}"
+        );
+        let server = |cmd: &str| {
+            let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/private-pipewire.sh");
+            let done = std::process::Command::new(script).args([cmd, &dir]).output();
+            assert!(done.is_ok_and(|o| o.status.success()), "{cmd}");
+        };
+        let (mut app, temp) = temp_app("woken");
+        app.sess.audio.wasapi_out = "Test Sink 2".into();
+        app.chans[1].s.input = Input::Stereo(0);
+        app.chans[1].s.in_dev = "Late Source".into();
+        app.restart_audio();
+        assert_eq!(app.audio.as_ref().expect("audio runs").info().out_name, "Test Sink 2");
+        app.tick();
+
+        crate::shell::take_wake();
+        let (late, _) = jack::Client::new("Late Source", jack::ClientOptions::NO_START_SERVER).expect("client");
+        let _a = late.register_port("out_1", jack::AudioOut::default()).expect("port");
+        let active = late.activate_async((), ()).expect("activate");
+        wait("the late device", || {
+            woken("the late device");
+            app.tick();
+            app.build_cfgs()[1].in_ports.n == 1
+        });
+        drop(active);
+
+        for _ in 0..2 {
+            crate::shell::take_wake();
+            server("stop");
+            wait("the loss", || {
+                woken("the loss");
+                app.tick();
+                app.audio.is_none()
+            });
+            assert!(app.status.starts_with("Audio device error: "), "{:?}", app.status);
+            app.tick();
+            assert!(app.audio.is_none());
+            server("start");
+            // One wake is enough: the wait ends only when audio can start.
+            woken("the return");
+            assert!(app.core.wait.as_ref().is_some_and(|w| w.ready()));
+            app.tick();
+            assert_eq!(
+                app.audio.as_ref().expect("audio is back").info().out_name,
+                "Test Sink 2"
+            );
+            assert_eq!(app.status, "");
+        }
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
