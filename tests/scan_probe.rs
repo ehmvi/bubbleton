@@ -36,6 +36,7 @@ fn bubbleton() -> ProbeCommand {
         program: env!("CARGO_BIN_EXE_bubbleton").into(),
         args: vec![scan::SCAN_ARG.into()],
         deadline: PROBE_DEADLINE,
+        children: 4,
     }
 }
 
@@ -208,6 +209,106 @@ fn clap_child_recovers_and_caches_all_descriptors() {
     assert!(out.status.success());
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rows[0]["cid"], "org.example.mono");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Four real children probe at once, with nothing inherited but their pipes, and the scanning
+/// program killed in the middle of it takes them all with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn children_inherit_nothing_and_die_with_the_program() {
+    use std::os::fd::IntoRawFd;
+    use std::time::Duration;
+
+    const DIR: &str = "BUBBLETON_TEST_SCAN_DIR";
+    // The program: this test again, in its own process.
+    if let Some(dir) = std::env::var_os(DIR) {
+        let dir = PathBuf::from(dir);
+        let leak = std::fs::File::create(dir.join("leak")).unwrap().into_raw_fd();
+        // SAFETY: a plain call on our own descriptor.
+        assert_eq!(unsafe { libc::fcntl(leak, libc::F_SETFD, 0) }, 0);
+        scan::scan_report(
+            &[dir.display().to_string()],
+            Some(&bubbleton()),
+            &dir.join("cache.json"),
+        );
+        return;
+    }
+    let dir = tmp_dir("quit");
+    let source = dir.join("hang.c");
+    std::fs::write(
+        &source,
+        r#"
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <stdbool.h>
+        #include <unistd.h>
+        static bool init(const char *path) {
+            char name[4096];
+            snprintf(name, sizeof(name), "%s.%d.pid", path, (int)getpid());
+            fclose(fopen(name, "w"));
+            for (;;) pause();
+        }
+        const struct {
+            uint32_t version[3];
+            bool (*init)(const char *);
+            void (*deinit)(void);
+            const void *(*factory)(const char *);
+        } clap_entry = {{1, 2, 0}, init, NULL, NULL};
+    "#,
+    )
+    .unwrap();
+    let compiled = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(dir.join("0.clap"))
+        .arg(source)
+        .status();
+    if compiled
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("skipped, no C compiler available");
+        return;
+    }
+    assert!(compiled.unwrap().success());
+    for i in 1..8 {
+        std::fs::copy(dir.join("0.clap"), dir.join(format!("{i}.clap"))).unwrap();
+    }
+    let mut program = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "children_inherit_nothing_and_die_with_the_program"])
+        .env(DIR, &dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    };
+    let pids = || -> Vec<String> {
+        let names = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+        names
+            .filter_map(|n| Some(n.to_str()?.strip_suffix(".pid")?.rsplit('.').next()?.to_owned()))
+            .collect()
+    };
+    let started = wait(&|| pids().len() >= 4);
+    let children = pids();
+    let leaked = children.iter().any(|pid| {
+        let open = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten();
+        open.filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|file| file == dir.join("leak"))
+    });
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert!(started && children.len() == 4, "{children:?}");
+    assert!(!leaked);
+    for pid in &children {
+        let stat = format!("/proc/{pid}/stat");
+        let gone = || std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "));
+        assert!(wait(&gone), "{pid} still running");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

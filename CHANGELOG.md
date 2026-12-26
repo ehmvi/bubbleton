@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, scanning plugins no longer makes the sound drop out, and finds them up to four times
+  faster.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed
