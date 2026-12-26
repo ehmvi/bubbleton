@@ -9,6 +9,7 @@ What changed in each version of Bubbleton. The format follows
 ### Fixed
 
 - Editing a mixer with many tracks uses less CPU.
+- A busy or slow disk no longer freezes the window while the session is saved.
 
 ## [0.5.1] - 2026-12-26
 

@@ -37,7 +37,7 @@ has to keep.
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (plugin loader for
+Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
 and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
 plugins' states for undo).
@@ -150,6 +150,11 @@ Shared state between threads:
 14. **Safety and robustness**:
     - an unreadable or unparsable `session.json` is kept as `session.json.bad`; all files are
       written through a temporary file, `sync_all` and a rename;
+    - an autosave writes a copy of the session on a thread of its own, so a slow disk never holds
+      the window. There is one at a time, and the next takes the mixer as it is once that one has
+      ended. Saves the caller relies on (quit, after a panic) wait for it, then write themselves.
+      So `session.tmp` has one writer and an older session never replaces a newer one. When the
+      thread cannot start or panics, the UI thread saves;
     - the session is saved at quit even while plugins are loading (unloaded devices keep the
       state from the file); built-in device states are copied on every save;
     - `App::shutdown` installs an empty engine and drops every live device, so plugins get
