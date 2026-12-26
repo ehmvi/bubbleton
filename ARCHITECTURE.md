@@ -52,7 +52,9 @@ Shared state between threads:
   an edit only commits the settings and the latency, so a drag frame never waits for a
   Linear Phase build. The audio thread tries to swap the newest plan at a block boundary,
   leaving old buffers for the builder to drop.
-  Both sides of the linear-phase crossfade read the same input history. The UI computes
+  A new linear-phase kernel first builds its FFT blocks, spread over 256 samples, while the
+  old one plays on; the crossfade starts 256 to 511 samples after the pickup, and the audio
+  latency does not change. Both sides of the crossfade read the same input history. The UI computes
   spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
 - `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet
   frames at both ends of the chain before the fader. After 30 seconds it skips the chain

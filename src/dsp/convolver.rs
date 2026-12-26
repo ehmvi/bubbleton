@@ -14,14 +14,14 @@ use std::sync::{Arc, OnceLock};
 const HEAD: usize = 128;
 const CHUNK: usize = 64;
 
-fn cached_fft(n: usize) -> (Arc<dyn Fft<f32>>, Arc<dyn Fft<f32>>) {
+pub(super) fn cached_fft(n: usize) -> (Arc<dyn Fft<f32>>, Arc<dyn Fft<f32>>) {
     static PLANNER: OnceLock<Mutex<FftPlanner<f32>>> = OnceLock::new();
     let mut p = PLANNER.get_or_init(|| Mutex::new(FftPlanner::new())).lock();
     (p.plan_fft_forward(n), p.plan_fft_inverse(n))
 }
 
 #[inline]
-fn has_avx2_fma() -> bool {
+pub(super) fn has_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
@@ -202,18 +202,16 @@ impl Stage {
             );
         } else {
             let b = self.b;
-            let n = 2 * b;
-            let (alr, ali) = (&self.acc_l_re, &self.acc_l_im);
-            let (arr, ari) = (&self.acc_r_re, &self.acc_r_im);
-            self.frame[0] = Complex32::new(alr[0] - ari[0], ali[0] + arr[0]);
-            for k in 1..b {
-                let (lr, li, rr, ri) = (alr[k], ali[k], arr[k], ari[k]);
-                self.frame[k] = Complex32::new(lr - ri, li + rr);
-                self.frame[n - k] = Complex32::new(lr + ri, rr - li);
-            }
-            self.frame[b] = Complex32::new(alr[b] - ari[b], ali[b] + arr[b]);
+            merge_soa(
+                &self.acc_l_re,
+                &self.acc_l_im,
+                &self.acc_r_re,
+                &self.acc_r_im,
+                b,
+                &mut self.frame,
+            );
             self.inv.process_with_scratch(&mut self.frame, &mut self.scratch);
-            for (j, z) in self.frame[b..n].iter().enumerate() {
+            for (j, z) in self.frame[b..].iter().enumerate() {
                 self.out_back_l[j] = z.re;
                 self.out_back_r[j] = z.im;
             }
@@ -292,7 +290,7 @@ impl Stage {
 
 /// Splits the spectrum `z` of a packed signal (left real, right imaginary) into unscaled half
 /// spectra (`2 * X`, bins `0..=b`) in split real/imag arrays.
-fn split_soa_unscaled(
+pub(super) fn split_soa_unscaled(
     z: &[Complex32],
     b: usize,
     l_re: &mut [f32],
@@ -321,6 +319,19 @@ fn split_soa_unscaled(
     r_im[b] = 0.0;
 }
 
+/// Packs the half spectra of two real signals into the spectrum `z` of one complex signal
+/// (left real, right imaginary).
+pub(super) fn merge_soa(l_re: &[f32], l_im: &[f32], r_re: &[f32], r_im: &[f32], b: usize, z: &mut [Complex32]) {
+    let n = 2 * b;
+    z[0] = Complex32::new(l_re[0] - r_im[0], l_im[0] + r_re[0]);
+    for k in 1..b {
+        let (lr, li, rr, ri) = (l_re[k], l_im[k], r_re[k], r_im[k]);
+        z[k] = Complex32::new(lr - ri, li + rr);
+        z[n - k] = Complex32::new(lr + ri, rr - li);
+    }
+    z[b] = Complex32::new(l_re[b] - r_im[b], l_im[b] + r_re[b]);
+}
+
 /// Like [`split_soa_unscaled`], multiplying every bin by `scale`.
 fn split_soa_scaled(
     z: &[Complex32],
@@ -342,7 +353,7 @@ fn split_soa_scaled(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn cmac_batch(
+pub(super) fn cmac_batch(
     use_avx2: bool,
     stride: usize,
     x_offs: &[usize],
@@ -675,7 +686,7 @@ impl Convolver {
 
 /// Adds `sum_{j} head[j] * hist[i + j]` into `out[i]` for `i in 0..out.len()`.
 #[inline]
-fn fir_add(use_avx2: bool, head: &[f32], hist: &[f32], out: &mut [f32]) {
+pub(super) fn fir_add(use_avx2: bool, head: &[f32], hist: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         // SAFETY: AVX2+FMA checked at construction; `hist.len() >= head.len() + out.len() - 1`.
