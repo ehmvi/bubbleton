@@ -639,11 +639,9 @@ impl Convolver {
                     yl[i] += fl[i];
                     yr[i] += fr[i];
                 }
-                let k_end = k0 + chunk - 1;
-                if k_end > 0 {
-                    let target = k_end * st.total_steps() / b;
-                    st.advance_to(target, self.use_avx2);
-                }
+                // Counts this chunk, so the last one finishes the frame. Left for the boundary, the
+                // inverse FFT would meet the next frame's load and the other stages' own FFTs.
+                st.advance_to((k0 + chunk) * st.total_steps() / b, self.use_avx2);
             }
 
             // 2. Append chunk to ring (power-of-2 >= 128, so a chunk never wraps).
@@ -916,6 +914,35 @@ mod tests {
             });
             let e = max_err(&l, &want_l).max(max_err(&r, &want_r));
             assert!(e < 1e-4, "len {len} varying blocks: error {e}");
+        }
+    }
+
+    #[test]
+    fn frames_finish_before_their_boundary() {
+        // Three stages. Blocks of one size, then of changing sizes.
+        let mut rng = Rng(3);
+        let h = rng.vec(20000, 0.01);
+        let mut conv = Convolver::new(&h, &h);
+        let varying = [1usize, 7, 64, 333, 4096, 2, 5000, 129, 31];
+        for sizes in [&[1][..], &[48], &[64], &[256], &varying] {
+            conv.reset();
+            let mut i = 0;
+            while conv.pos < 3 * 4096 {
+                // Stop at each 64-sample boundary to look at the state there.
+                let mut left = sizes[i % sizes.len()];
+                i += 1;
+                while left > 0 {
+                    let n = left.min(CHUNK - conv.pos as usize % CHUNK);
+                    let mut x = rng.vec(n, 1.0);
+                    conv.process(&mut x.clone(), &mut x, 0.0, 1.0);
+                    left -= n;
+                    for st in &conv.stages {
+                        if (conv.pos as usize).is_multiple_of(st.b) {
+                            assert_eq!(st.steps_done, st.total_steps(), "stage {} at {}", st.b, conv.pos);
+                        }
+                    }
+                }
+            }
         }
     }
 

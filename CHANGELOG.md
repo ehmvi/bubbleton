@@ -9,6 +9,7 @@ What changed in each version of Bubbleton. The format follows
 ### Fixed
 
 - An open window uses far less CPU and graphics power while nothing sounds.
+- The IR Loader has smaller CPU peaks with long impulse responses.
 
 ## [0.5.5] - 2026-12-28
 
