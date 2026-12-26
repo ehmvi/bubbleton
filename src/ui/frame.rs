@@ -486,10 +486,10 @@ mod headless {
         };
         let on = egui::pos2(center("On").x, center("1 Audio · Audio Effect Rack · Utility").y);
         click(&mut app, &ctx, center("Park idle plugins"));
-        assert!(app.dirty && !app.sess.park && !app.engine.park.load(std::sync::atomic::Ordering::Relaxed));
-        app.dirty = false;
+        assert!(app.unsaved() && !app.sess.park && !app.engine.park.load(std::sync::atomic::Ordering::Relaxed));
+        app.core.unsaved = false;
         click(&mut app, &ctx, on);
-        assert!(app.dirty && !app.chans[0].s.plugins[0].chains.as_ref().unwrap()[0].plugins[0].enabled);
+        assert!(app.unsaved() && !app.chans[0].s.plugins[0].chains.as_ref().unwrap()[0].plugins[0].enabled);
         let crate::device::Live::Rack(chains) = &app.chans[0].live[0] else {
             panic!()
         };
@@ -581,7 +581,7 @@ mod headless {
             out.textures_delta.clear();
         };
         drop(&mut app, theme_path.clone(), 0.1);
-        assert!(app.dirty);
+        assert!(app.unsaved());
         assert_eq!(app.status, "Theme: Blue");
         assert_eq!(app.sess.theme, "Blue");
         assert_eq!(theme().scanlines, 7);
