@@ -559,7 +559,11 @@ fn show_clipped(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rect, band: Se
 
     draw_header(app, ui, i, &g);
     draw_routing(app, ui, i, &g, edit, App::strip_sources);
-    if let Some((plugin, what)) = crate::device::warning(&app.chans[i].live) {
+    let waits = super::app::silent_for(&app.chans[i], &app.missing_plugins).map(|p| {
+        let what = "is still loading. This strip is silent until then.";
+        (p.name.clone(), what.to_string())
+    });
+    if let Some((plugin, what)) = waits.or_else(|| crate::device::warning(&app.chans[i].live)) {
         // The caption above the input is the one line a strip can spare.
         let line = Rect::from_min_max(pos2(g.x0, g.header.max.y), pos2(g.x1, g.in1.min.y));
         painter.rect_filled(line, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));

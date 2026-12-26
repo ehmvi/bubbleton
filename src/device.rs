@@ -78,7 +78,8 @@ pub enum DevKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Health {
     Running,
-    /// Its plugin takes long to load. The device is bypassed until then.
+    /// Its plugin takes long to load. The device is bypassed until then, and its strip silent if
+    /// it did not play before ([`Processor::starting`]).
     Loading,
     /// Its plugin ended, as described, and is being started again.
     Restarting(String),
@@ -163,6 +164,11 @@ pub trait Processor: Send + Sync {
     fn warning(&self) -> Option<String> {
         let past = || self.past_crash().map(|how| format!("{how} and was started again"));
         self.health().trouble().or_else(past)
+    }
+    /// The plugin has yet to load for the first time, and still may. A strip that needs it is
+    /// silent until then.
+    fn starting(&self) -> bool {
+        false
     }
     /// Starts a plugin again that crashed or does not answer, with its last known state.
     fn reload(&self) {}
@@ -401,17 +407,47 @@ fn load_slots(
 }
 
 /// [`load_chain_active`] for several strips at once, each given as whether it is active and its
-/// chain. The chains come back in the same order. Plugins of all of them load side by side where
-/// [`pool`](crate::plugin::pool) allows it.
-pub fn load_chains_active(strips: &[(bool, Vec<PluginDesc>)], sr: f64, max_block: usize) -> Vec<Vec<Live>> {
-    load_together(sr, max_block, |one| {
-        let mut lives = Vec::new();
-        for (active, descs) in strips {
-            let wanted = |d: &PluginDesc, rack, chain| should_load(*active, d.enabled, rack, chain);
-            lives.push(fill_slots(descs, &wanted, one));
+/// chain. Plugins of all of them load side by side where [`pool`](crate::plugin::pool) allows it.
+/// Each strip is handed to `done` with its index as soon as its own devices are loaded, on
+/// whatever thread loaded the last one.
+pub fn load_chains_active(
+    strips: &[(bool, Vec<PluginDesc>)],
+    sr: f64,
+    max_block: usize,
+    done: &(dyn Fn(usize, Vec<Live>) + Sync),
+) {
+    fn fill<'d>((active, descs): &'d (bool, Vec<PluginDesc>), one: &mut LoadOne<'d, '_>) -> Vec<Live> {
+        let wanted = |d: &PluginDesc, rack, chain| should_load(*active, d.enabled, rack, chain);
+        fill_slots(descs, &wanted, one)
+    }
+    let mut descs = Vec::new();
+    // For each strip its first place in `descs`, and the results that are there.
+    let mut parts = Vec::new();
+    for (i, strip) in strips.iter().enumerate() {
+        let first = descs.len();
+        let live = fill(strip, &mut |d| {
+            descs.push((i, d));
+            Err(String::new())
+        });
+        if descs.len() == first {
+            // Nothing to wait for.
+            done(i, live);
         }
-        lives
-    })
+        let results: Vec<Option<Result<DeviceRef, String>>> = (first..descs.len()).map(|_| None).collect();
+        parts.push((first, parking_lot::Mutex::new(results)));
+    }
+    let (owners, descs): (Vec<usize>, Vec<&PluginDesc>) = descs.into_iter().unzip();
+    crate::plugin::pool::load_each(&descs, sr, max_block, &|j, loaded| {
+        let i = owners[j];
+        let (first, results) = &parts[i];
+        let mut results = results.lock();
+        results[j - first] = Some(loaded);
+        if results.iter().all(Option::is_some) {
+            let mut loaded = std::mem::take(&mut *results).into_iter().flatten();
+            let mut next = |_: &PluginDesc| loaded.next().unwrap_or_else(|| Err("Could not load".into()));
+            done(i, fill(&strips[i], &mut next));
+        }
+    });
 }
 
 /// Gives the device of one description, or the error that keeps it out.

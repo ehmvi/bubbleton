@@ -330,6 +330,7 @@ fn a_crash_while_loading_still_gives_a_device() {
     let dev = rig.load("40");
     LATENCY_CHANGED.store(false, Relaxed);
     play_until(&dev, 0.25);
+    assert!(!dev.imp.starting());
     drop(dev);
     // Every time: bypassed, with its state kept for the session.
     rig.fail(LOAD, ARMED | ABORT);
@@ -337,6 +338,10 @@ fn a_crash_while_loading_still_gives_a_device() {
     wait_health(&dev, "crash", |h| matches!(h, Health::Crashed(_)));
     assert_eq!(dev.name, "Test plugin");
     assert_eq!(dev.imp.state(), [0x40]);
+    assert!(
+        !dev.imp.starting(),
+        "a strip must not wait for a plugin that was given up"
+    );
     assert_eq!(play_until(&dev, 1.0).last(), Some(&1.0));
     rig.fail(0, 0);
     dev.imp.reload();

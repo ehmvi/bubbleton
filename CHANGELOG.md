@@ -9,6 +9,10 @@ What changed in each version of Bubbleton. The format follows
 ### Fixed
 
 - On Linux, sessions and presets with slow plugins open faster: up to four plugins load at once.
+- On Linux, sound starts as soon as Bubbleton opens. Each track comes in when its own plugins are
+  loaded, so one slow plugin no longer holds up the whole mixer.
+- A track is silent while its plugins load, after a preset, an undo or switching it on. Until now
+  it could let the unprocessed microphone through.
 
 ## [0.5.1] - 2026-12-26
 

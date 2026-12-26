@@ -14,17 +14,28 @@ const WIDTH: usize = 4;
 /// Loads every description, starting them in order. The results are in the order of `descs`. A
 /// plugin that panics while loading leaves the others to load.
 pub fn load(descs: &[&PluginDesc], sr: f64, max_block: usize) -> Vec<Result<DeviceRef, String>> {
-    let families: Vec<String> = descs.iter().map(|d| family(&d.path)).collect();
     let results: Vec<_> = descs.iter().map(|_| Mutex::new(None)).collect();
-    run(&families, width(), &|i| {
-        let loaded = catch_unwind(AssertUnwindSafe(|| device::load(descs[i], sr, max_block)));
-        *results[i].lock() = Some(loaded.unwrap_or_else(|_| Err("Could not load".into())));
-    });
+    load_each(descs, sr, max_block, &|i, loaded| *results[i].lock() = Some(loaded));
     let missed = || Err("Could not load".into());
     results
         .into_iter()
         .map(|r| r.into_inner().unwrap_or_else(missed))
         .collect()
+}
+
+/// [`load`] that hands each result to `done` with its index as soon as it is there, on the thread
+/// that loaded it.
+pub fn load_each(
+    descs: &[&PluginDesc],
+    sr: f64,
+    max_block: usize,
+    done: &(dyn Fn(usize, Result<DeviceRef, String>) + Sync),
+) {
+    let families: Vec<String> = descs.iter().map(|d| family(&d.path)).collect();
+    run(&families, width(), &|i| {
+        let loaded = catch_unwind(AssertUnwindSafe(|| device::load(descs[i], sr, max_block)));
+        done(i, loaded.unwrap_or_else(|_| Err("Could not load".into())));
+    });
 }
 
 /// One processor stays free for the audio that may be running, but never less than two loads, so

@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SILENCE: f32 = 3.2e-5;
+/// How a strip that waited for its devices comes in, in seconds: they run unheard, then it fades.
+const INTRO_WAIT: f64 = 0.02;
+const INTRO_FADE: f64 = 0.01;
 
 fn park_limit(sr: f64, enabled: bool) -> u64 {
     if enabled { (sr * 30.0) as u64 } else { u64::MAX }
@@ -116,6 +119,11 @@ pub struct StripCfg {
     /// `Some(channel)` for a MIDI track (0 = all, 1..=16).
     pub midi: Option<u8>,
     pub slots: Vec<Slot>,
+    /// Every device the strip needs is loaded, or has failed for good. A strip that is not ready
+    /// stays silent, as if switched off: without its devices it would let the raw input through.
+    /// One that already plays goes on while a device is added to it. Set for a strip that is
+    /// off too, since a MIDI map can switch it on before the UI looks again.
+    pub ready: bool,
     pub meter: Arc<Meter>,
 }
 
@@ -429,8 +437,17 @@ struct RtStrip {
     release: [u128; 16],
     /// Channels owed a sustain-off, one bit per channel.
     pedal_off: u16,
-    /// `active` as of the previous sub-block, to find the MIDI switch-off edge.
+    /// [`RtStrip::on`] as of the previous sub-block, to find the MIDI switch-off edge.
     was_active: bool,
+    /// [`StripCfg::ready`].
+    ready: bool,
+    /// The strip has been on since it was last switched on.
+    playing: bool,
+    /// Frames since a strip that had to wait for its devices became ready, while it comes in.
+    intro: Option<usize>,
+    /// Frames its devices run unheard first: the silence their latency starts with, and a few
+    /// blocks for plugins to answer the first ones, which are often late.
+    intro_wait: usize,
 }
 
 /// Linear gain of a level of `db`, capped at the control's top `max`. Levels reach the
@@ -518,7 +535,11 @@ impl RtStrip {
             held: [0; 16],
             release: [0; 16],
             pedal_off: 0,
-            was_active: c.active,
+            was_active: c.active && c.ready,
+            ready: c.ready,
+            playing: false,
+            intro: None,
+            intro_wait: 0,
         }
     }
 
@@ -613,6 +634,8 @@ impl RtStrip {
         self.release = o.release;
         self.pedal_off = o.pedal_off;
         self.was_active = o.was_active;
+        self.playing = o.playing && self.wanted();
+        self.intro = o.intro;
         // A rebuild can change the MIDI channel too.
         let midi = self.midi;
         self.midi = o.midi;
@@ -657,10 +680,37 @@ impl RtStrip {
             })
     }
 
+    /// Switched on. The Master ignores `active` and always plays.
+    fn wanted(&self) -> bool {
+        self.active || self.kind == Kind::Master
+    }
+
+    /// Switched on, and not waiting for its devices ([`StripCfg::ready`]).
+    fn on(&self) -> bool {
+        self.wanted() && (self.ready || self.playing)
+    }
+
+    /// Start of a sub-block of `m` frames. The gain of the strip at its end: 0 while it is off or
+    /// waits for its devices, then a rise to 1 that starts once they give sound.
+    fn come_in(&mut self, m: usize, sr: f64) -> f32 {
+        self.playing = self.on();
+        if !self.playing {
+            if self.wanted() {
+                self.intro = Some(0);
+            }
+            return 0.0;
+        }
+        let Some(at) = self.intro else { return 1.0 };
+        let at = at + m;
+        let gain = at.saturating_sub(self.intro_wait) as f32 / (sr * INTRO_FADE) as f32;
+        self.intro = (gain < 1.0).then_some(at);
+        gain.min(1.0)
+    }
+
     /// Exact compare with 0, as specified: a strip is processed while anything still sounds.
     #[inline]
     fn alive(&self) -> bool {
-        self.active || self.cur[0] != 0.0 || self.cur[1] != 0.0 || self.cur_send.iter().any(|&g| g != 0.0)
+        self.on() || self.cur[0] != 0.0 || self.cur[1] != 0.0 || self.cur_send.iter().any(|&g| g != 0.0)
     }
 
     /// Same id, kind, send count and slot shapes (the same device objects at the same places).
@@ -706,10 +756,12 @@ impl RtStrip {
                 *lin = send_gain(src);
             }
         }
-        if self.active != c.active {
+        if self.active != c.active || self.ready != c.ready {
             self.silent_samples = 0;
         }
         self.active = c.active;
+        self.ready = c.ready;
+        self.playing &= self.wanted();
         self.solo = c.solo;
         self.pre = c.pre;
         self.set_midi(c.midi);
@@ -882,7 +934,7 @@ impl RtStrip {
     /// Returns true for any delivery, including releases owed to an inactive track.
     fn midi_input(&mut self, events: &[[u8; 3]]) -> bool {
         let pass = channel_mask(self.midi);
-        if self.was_active && !self.active {
+        if self.was_active && !self.on() {
             // Linux choice (ARCHITECTURE.md 2.4): the release list is sent once on the edge,
             // whatever the fader state.
             self.owe_release(u16::MAX);
@@ -906,7 +958,7 @@ impl RtStrip {
                 *bits &= !(1u128 << note);
             }
         }
-        if self.active {
+        if self.on() {
             for e in events {
                 if n == MAX_EVENTS {
                     break;
@@ -1393,6 +1445,10 @@ impl Built {
     /// readers need storage. Disabled descriptors still affect ordering.
     fn route_sidechains(&mut self) {
         let totals: Vec<_> = self.strips.iter_mut().map(|s| s.walk_devices(|_, _| {})).collect();
+        for (s, latency) in self.strips.iter_mut().zip(&totals) {
+            let wait = (self.sr * INTRO_WAIT) as usize + 2 * self.max_block;
+            s.intro_wait = wait + latency.min(&(self.sr as usize));
+        }
         let mut dependencies = vec![Vec::new(); self.strips.len()];
         let cap = (2.0 * self.sr) as usize;
         for (i, strip) in self.strips.iter_mut().enumerate() {
@@ -1625,6 +1681,7 @@ impl Engine {
         limit: u64,
     ) {
         let any_solo = self.any_solo;
+        let sr = self.b.sr;
         let Some(fr) = self.b.first_ret else { return };
         let strips = &mut self.b.strips;
         if fr >= strips.len() {
@@ -1645,6 +1702,7 @@ impl Engine {
         for &i in &self.b.order {
             let (before, rest) = tracks.split_at_mut(i);
             let s = &mut rest[0];
+            let gain = s.come_in(m, sr);
             let mut alive = s.alive();
             let mut midi = false;
             if s.kind == Kind::Track {
@@ -1659,13 +1717,9 @@ impl Engine {
                     None => false,
                 };
             }
-            s.was_active = s.active;
+            s.was_active = s.playing;
             s.process_devices(i, taps, m, alive, midi, limit);
-            let a = if s.active && (!any_solo || s.solo_audible) {
-                1.0
-            } else {
-                0.0
-            };
+            let a = if !any_solo || s.solo_audible { gain } else { 0.0 };
             s.sends(rets, m, a, true);
             s.fader(m, a);
             s.sends(rets, m, a, false);
@@ -1682,10 +1736,11 @@ impl Engine {
         }
 
         for (j, s) in rets.iter_mut().enumerate() {
+            let gain = s.come_in(m, sr);
             s.process_devices(fr + j, taps, m, s.alive(), false, limit);
-            s.was_active = s.active;
+            s.was_active = s.playing;
             // Returns ignore solo.
-            s.fader(m, if s.active { 1.0 } else { 0.0 });
+            s.fader(m, gain);
             if s.has_signal {
                 match s.out {
                     Out::Ext(_) => s.write_ext(outs, off, m),
@@ -1694,10 +1749,9 @@ impl Engine {
             }
         }
 
-        // The Master ignores `active` and always plays, so its devices always run: `alive()`
-        // would skip them while its ramp state is still 0, letting the dry mix through.
-        master.process_devices(fr + rets.len(), taps, m, true, false, limit);
-        master.fader(m, 1.0);
+        let gain = master.come_in(m, sr);
+        master.process_devices(fr + rets.len(), taps, m, master.alive(), false, limit);
+        master.fader(m, gain);
         master.write_ext(outs, off, m);
     }
 
@@ -1776,6 +1830,7 @@ impl Engine {
                 // The Master always plays and has no activator: it stays on.
                 if d2 > 0 && s.kind != Kind::Master {
                     s.active = !s.active;
+                    s.playing &= s.active;
                     s.silent_samples = 0;
                 }
             }
@@ -1901,6 +1956,7 @@ mod tests {
             pre: false,
             midi: None,
             slots: Vec::new(),
+            ready: true,
             meter: Arc::new(Meter::default()),
         }
     }
@@ -3584,6 +3640,129 @@ mod tests {
         let o = run(&mut e, &[0.5, 0.5], 4, 4, &[]);
         assert_eq!(o[2], vec![0.0; 4], "return B receives a send that is off");
         assert_eq!(o[0], vec![0.5; 4], "return A's send restarted its ramp");
+    }
+
+    /// A strip that waits for its devices gives nothing to anyone: not to the Main, a send
+    /// before or after its fader, or a sidechain. Then it comes in without a jump, after the
+    /// silence of its latency.
+    #[test]
+    fn a_strip_that_is_not_ready_is_silent_everywhere_and_then_fades_in() {
+        const N: usize = 64;
+        let late = gain(1.0);
+        let build = |ready: bool| {
+            let mut t = track(1);
+            t.ready = ready;
+            t.sends = vec![0.0, 0.0];
+            t.slots = vec![Slot::Empty, Slot::Dev(late.clone())];
+            let mut key = track(2);
+            key.input = Input::None;
+            key.slots = vec![listen(1)];
+            key.out = Out::Ext(Input::Stereo(3));
+            let mut rets = [cfg(3, Kind::Return), cfg(4, Kind::Return)];
+            for (k, r) in rets.iter_mut().enumerate() {
+                r.out = Out::Ext(Input::Stereo(1 + k as u16));
+                r.pre = k == 0;
+            }
+            let [a, b] = rets;
+            let mut cfgs = vec![t, key, a, b, master(5)];
+            for c in &mut cfgs {
+                c.out_ports = Ports { off: 0, n: 8 };
+            }
+            cfgs
+        };
+        let mut e = engine(build(false), N);
+        for _ in 0..50 {
+            let o = run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            assert!(o.iter().flatten().all(|&v| v == 0.0));
+        }
+        assert_eq!(calls(&late), 0);
+        // Ready through a rebuild, as when its devices arrive.
+        e.install(Engine::build(build(true), SR, N));
+        let mut heard = vec![Vec::new(); 8];
+        for _ in 0..50 {
+            for (all, o) in heard.iter_mut().zip(run(&mut e, &[0.5, 0.5], 8, N, &[])) {
+                all.extend(o);
+            }
+        }
+        for out in [0, 2, 4] {
+            let x = &heard[out];
+            assert_eq!(x.last(), Some(&0.5), "output {out}");
+            // The devices ran unheard for 20 ms first, then the fade takes 10 ms. After the
+            // fader it is both in the send and in what is sent, so it is steeper there.
+            assert!(x[..960].iter().all(|&v| v == 0.0));
+            assert!(
+                x.windows(2).all(|w| (0.0..0.0022).contains(&(w[1] - w[0]))),
+                "a jump on output {out}"
+            );
+        }
+        // Switched off and on again it is back within a block, as ever.
+        for active in [false, true] {
+            let mut c = build(true);
+            c[0].active = active;
+            e.install(Engine::build(c, SR, N));
+            let o = run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            assert_eq!(
+                run(&mut e, &[0.5, 0.5], 8, N, &[])[0][N - 1],
+                if active { 0.5 } else { 0.0 }
+            );
+            assert!(o[0][N / 2] > 0.2 && o[0][N / 2] < 0.3);
+        }
+    }
+
+    /// A waiting Group, Return or Master holds back what goes through it, and only that.
+    #[test]
+    fn a_waiting_bus_holds_back_what_goes_through_it() {
+        for (waiting, heard) in [(1, [0.0, 0.5, 0.0]), (3, [0.5, 0.0, 0.5]), (4, [0.0, 0.5, 0.0])] {
+            let mut g = cfg(1, Kind::Group);
+            g.sends = vec![DB_OFF];
+            let mut t = track(2);
+            t.parent = 1;
+            t.sends = vec![0.0];
+            let mut r = cfg(3, Kind::Return);
+            r.out = Out::Ext(Input::Stereo(1));
+            let mut cfgs = vec![g, t, r, master(4)];
+            for c in &mut cfgs {
+                c.out_ports = Ports { off: 0, n: 4 };
+                c.ready = c.id != waiting;
+            }
+            let mut e = engine(cfgs, 64);
+            let o = steady(&mut e, &[0.5, 0.5], 4);
+            assert_eq!([o[0], o[2], o[1]], heard, "strip {waiting} waits");
+        }
+    }
+
+    /// A strip that plays goes on while it waits for one more device. One that is switched on,
+    /// even by a MIDI map the UI has not seen yet, does not start without its devices.
+    #[test]
+    fn a_playing_strip_goes_on_and_a_switched_on_one_waits() {
+        let mut c = vec![track(1), master(2)];
+        let mut e = engine(copies(&c), 64);
+        assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.5);
+        c[0].ready = false;
+        assert!(e.sync(&c));
+        assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
+        e.install(Engine::build(copies(&c), SR, 64));
+        assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
+
+        let toggle = Map {
+            msg: [0x90, 1],
+            target: Target::Active(1),
+            min: 0.0,
+            max: 1.0,
+        };
+        // Twice within one block too.
+        e.apply_map(&toggle, 0x90, 127);
+        e.apply_map(&toggle, 0x90, 127);
+        run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+        for _ in 0..50 {
+            assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.0);
+        }
+        c[0].ready = true;
+        assert!(e.sync(&c));
+        for _ in 0..30 {
+            steady(&mut e, &[0.5, 0.5], 2);
+        }
+        assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.5);
     }
 
     #[test]

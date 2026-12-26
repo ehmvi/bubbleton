@@ -213,6 +213,16 @@ Shared state between threads:
 18. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
     `Session::seen_version`. On startup with an existing session, the "What's new" window shows
     only entries newer than `seen_version`.
+19. **Audio before plugins** (Linux): at start-up audio starts first, and each strip comes in when
+    its own devices are loaded. After a preset, an undo or a paste too (on macOS all strips come in
+    when the whole load ends, and audio starts after it).
+    - A strip that waits is silent like one switched off, never dry: nothing of it reaches the
+      Main, a send or a sidechain. A waiting Group, Return or Main holds back what goes
+      through it. `StripCfg::ready` tells the engine, `ui::app::awaited` decides.
+    - A plugin that is off, or that failed for good, is not waited for. One that takes longer
+      than the load does (10 s) is, for up to 120 s, and the status line and the strip say so.
+    - A strip that already plays goes on while a device is added to it.
+    - It comes in after its latency and 20 ms or more of running unheard, with a 10 ms fade.
 
 ## 3. Rules for changes
 

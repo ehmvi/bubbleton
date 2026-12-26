@@ -43,7 +43,8 @@ pub const HOST_ARG: &str = "--host-plugin";
 const RELOADED: &str = "was reloaded";
 /// How long a plugin may take over one block before its process is ended.
 const FREEZE: Duration = Duration::from_secs(2);
-/// A load slower than this goes on in the background, and the session opens without it.
+/// A load slower than this goes on in the background. The session opens, and only the plugin's
+/// strip still waits for it.
 const LOAD_PATIENCE: Duration = Duration::from_secs(10);
 /// A load slower than this is given up.
 const LOAD_LIMIT: Duration = Duration::from_secs(120);
@@ -217,6 +218,8 @@ struct Shared {
     next: Mutex<Option<Arc<Process>>>,
     retired: Mutex<Option<Arc<Process>>>,
     health: Mutex<Health>,
+    /// The plugin loaded once, or it was given up. Until then its strip is silent.
+    settled: AtomicBool,
     /// How the plugin ended before its last restart, until the status told it.
     ended: Mutex<Option<String>>,
     /// The same, until the user dismisses the warning.
@@ -262,6 +265,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         next: Mutex::new(None),
         retired: Mutex::new(None),
         health: Mutex::new(Health::Loading),
+        settled: AtomicBool::new(false),
         ended: Mutex::new(None),
         past_crash: Mutex::new(None),
         restarts: AtomicU32::new(1),
@@ -322,6 +326,9 @@ fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
 
 impl Shared {
     fn set_health(&self, h: Health) {
+        if matches!(h, Health::Running | Health::Crashed(_)) {
+            self.settled.store(true, Release);
+        }
         *self.health.lock() = h;
         CHANGED.store(true, Release);
     }
@@ -343,6 +350,8 @@ impl Shared {
             Err(why) => {
                 // The watcher reports the death.
                 if why == NoAnswer::Late {
+                    // The second try may take as long. The strip does not wait for it.
+                    self.settled.store(true, Release);
                     *process.end.lock() = "did not finish loading".into();
                     process.kill();
                 }
@@ -631,6 +640,10 @@ impl Processor for Isolated {
             return Health::NotAnswering;
         }
         h
+    }
+
+    fn starting(&self) -> bool {
+        !self.0.settled.load(Acquire)
     }
 
     fn take_restart(&self) -> Option<String> {

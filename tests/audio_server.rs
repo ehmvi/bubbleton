@@ -868,6 +868,7 @@ fn e_midi_two_byte_messages() {
         pre: false,
         midi: Some(0),
         slots: vec![Slot::Dev(spy.clone())],
+        ready: true,
         meter: Arc::new(Meter::default()),
     };
     let m = StripCfg {
@@ -896,6 +897,7 @@ fn e_midi_two_byte_messages() {
         pre: false,
         midi: Some(0),
         slots: vec![Slot::Dev(spy.clone())],
+        ready: true,
         meter: Arc::new(Meter::default()),
     };
     h.rebuild(vec![track, m], b.info().sr, b.info().block);
@@ -1119,6 +1121,7 @@ fn j_cpu_and_no_alloc() {
             pre: false,
             midi: None,
             slots: vec![Slot::Dev(d)],
+            ready: true,
             meter: Arc::new(Meter::default()),
         });
     }
@@ -1148,6 +1151,7 @@ fn j_cpu_and_no_alloc() {
         pre: false,
         midi: None,
         slots: vec![Slot::Dev(spy)],
+        ready: true,
         meter: Arc::new(Meter::default()),
     });
     h.rebuild(cfgs, sr, block);
