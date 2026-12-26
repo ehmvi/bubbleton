@@ -400,6 +400,35 @@ fn load_slots(
     load_slots_where(descs, strip_active, &|_| true, sr, max_block, errors)
 }
 
+/// [`load_chain_active`] for several strips at once, each given as whether it is active and its
+/// chain. The chains come back in the same order. Plugins of all of them load side by side where
+/// [`pool`](crate::plugin::pool) allows it.
+pub fn load_chains_active(strips: &[(bool, Vec<PluginDesc>)], sr: f64, max_block: usize) -> Vec<Vec<Live>> {
+    load_together(sr, max_block, |one| {
+        let mut lives = Vec::new();
+        for (active, descs) in strips {
+            let wanted = |d: &PluginDesc, rack, chain| should_load(*active, d.enabled, rack, chain);
+            lives.push(fill_slots(descs, &wanted, one));
+        }
+        lives
+    })
+}
+
+/// Gives the device of one description, or the error that keeps it out.
+type LoadOne<'d, 'a> = dyn FnMut(&'d PluginDesc) -> Result<DeviceRef, String> + 'a;
+
+/// Loads all devices `slots` asks for, then lets it place them. `slots` runs twice and must ask
+/// for the same devices in the same order.
+fn load_together<'d, T>(sr: f64, max_block: usize, slots: impl Fn(&mut LoadOne<'d, '_>) -> T) -> T {
+    let mut descs = Vec::new();
+    slots(&mut |d| {
+        descs.push(d);
+        Err(String::new())
+    });
+    let mut loaded = crate::plugin::pool::load(&descs, sr, max_block).into_iter();
+    slots(&mut |_| loaded.next().unwrap_or_else(|| Err("Could not load".into())))
+}
+
 fn load_slots_where(
     descs: &[PluginDesc],
     strip_active: Option<bool>,
@@ -411,13 +440,24 @@ fn load_slots_where(
     let wanted = |d: &PluginDesc, rack, chain| {
         now(d) && strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain))
     };
-    let one = |d: &PluginDesc, errors: &mut Vec<String>| match load(d, sr, max_block) {
-        Ok(dev) => Ok(dev),
-        Err(e) => {
-            errors.push(format!("{}: {}", d.name, e));
-            Err(e)
-        }
-    };
+    let (live, failed) = load_together(sr, max_block, |one| {
+        let mut failed = Vec::new();
+        let live = fill_slots(descs, &wanted, &mut |d| {
+            one(d).inspect_err(|e| failed.push(format!("{}: {}", d.name, e)))
+        });
+        (live, failed)
+    });
+    errors.extend(failed);
+    live
+}
+
+/// One live entry per description: what `one` gives for a wanted device, an empty slot for the
+/// others. `wanted` is told whether the rack and the chain around a device are on.
+fn fill_slots<'d>(
+    descs: &'d [PluginDesc],
+    wanted: &dyn Fn(&PluginDesc, bool, bool) -> bool,
+    one: &mut LoadOne<'d, '_>,
+) -> Vec<Live> {
     descs
         .iter()
         .map(|d| match &d.chains {
@@ -431,7 +471,7 @@ fn load_slots_where(
                                 if p.is_rack() || !wanted(p, d.enabled, c.active) {
                                     None
                                 } else {
-                                    one(p, errors).ok()
+                                    one(p).ok()
                                 }
                             })
                             .collect()
@@ -439,7 +479,7 @@ fn load_slots_where(
                     .collect(),
             ),
             None if !wanted(d, true, true) => Live::Unloaded,
-            None => match one(d, errors) {
+            None => match one(d) {
                 Ok(dev) => Live::Dev(dev),
                 Err(e) => Live::Missing(e),
             },

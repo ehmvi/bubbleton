@@ -1379,12 +1379,9 @@ impl App {
                 }
                 Box::new(move || {
                     let mut result = LoadResult::default();
-                    for job in jobs {
-                        // One plugin that panics while loading leaves the others to load.
-                        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            device::load(&job.desc, rate.0, rate.1)
-                        }))
-                        .unwrap_or_else(|_| Err("Could not load".into()));
+                    let descs: Vec<&PluginDesc> = jobs.iter().map(|job| &job.desc).collect();
+                    let loaded = crate::plugin::pool::load(&descs, rate.0, rate.1);
+                    for (job, loaded) in jobs.into_iter().zip(loaded) {
                         let live = match loaded {
                             Ok(dev) => Live::Dev(dev),
                             Err(e) => {
@@ -1419,12 +1416,12 @@ impl App {
                 self.sync_plugin_states();
                 let descs: Vec<_> = self.chans.iter().map(|c| (c.s.active, c.s.plugins.clone())).collect();
                 Box::new(move || {
-                    let mut errors = Vec::new();
-                    let mut result = LoadResult::default();
-                    for (active, plugins) in descs {
-                        let live = device::load_chain_active(&plugins, active, rate.0, rate.1, &mut errors);
-                        record_failures(&plugins, &live, active, &mut result.missing, &mut result.failed);
-                        result.lives.push(live);
+                    let mut result = LoadResult {
+                        lives: device::load_chains_active(&descs, rate.0, rate.1),
+                        ..LoadResult::default()
+                    };
+                    for ((active, plugins), live) in descs.iter().zip(&result.lives) {
+                        record_failures(plugins, live, *active, &mut result.missing, &mut result.failed);
                     }
                     result
                 })
@@ -3034,6 +3031,55 @@ mod tests {
             }
             tick_until(&mut app, |a| !a.loading);
             assert!(matches!(&app.chans[0].live[0], Live::Dev(d) if d.name == key), "{key}");
+        }
+    }
+
+    /// Plugins of several strips load at the same time, for a preset and for empty slots alike,
+    /// and each ends up in its own slot whatever the order they finish in.
+    #[test]
+    fn plugins_load_side_by_side_into_their_own_slots() {
+        use crate::device::slow;
+        for (slots, names) in [
+            (false, ["side-a", "side-b-fail", "side-c"]),
+            (true, ["slot-a", "slot-b-fail", "slot-c"]),
+        ] {
+            let mut holds: Vec<_> = names.map(slow::hold).into();
+            let mut app = default_app();
+            let desc = |i: usize| PluginDesc::builtin(&slow::path(names[i]), names[i]);
+            let mut off = desc(0);
+            off.enabled = false;
+            let mut rack = PluginDesc::rack();
+            rack.chains.as_mut().unwrap()[0].plugins = vec![off, desc(1), desc(2)];
+            let mut strips: Vec<Strip> = app.chans[..2].iter().map(|c| c.s.clone()).collect();
+            strips[0].plugins = vec![desc(0)];
+            strips[1].plugins = vec![rack];
+            if slots {
+                for (c, s) in app.chans.iter_mut().zip(strips) {
+                    c.s = s;
+                }
+                app.chans[0].live = vec![Live::Unloaded];
+                app.chans[1].live = vec![Live::Rack(vec![vec![None, None, None]])];
+                app.request_load(LoadWhy::Slots(SlotWhy::Edit));
+            } else {
+                let maps = Vec::new();
+                app.apply_preset("Side", Preset { strips, maps });
+            }
+            // None can finish before all have started.
+            tick_until(&mut app, |_| names.iter().all(|n| slow::started(n)));
+            assert!(app.loading);
+            // The last one first.
+            while holds.pop().is_some() {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            tick_until(&mut app, |a| !a.loading);
+            assert!(matches!(&app.chans[0].live[0], Live::Dev(d) if d.name == names[0]));
+            let Live::Rack(chains) = &app.chans[1].live[0] else {
+                panic!()
+            };
+            let loaded = |i: usize| chains[0][i].as_ref().map(|d| d.name.as_str());
+            assert_eq!([loaded(0), loaded(1), loaded(2)], [None, None, Some(names[2])]);
+            assert!(app.missing_plugins.contains(&slow::path(names[1])));
+            assert!(app.status.contains(names[1]), "{}", app.status);
         }
     }
 }

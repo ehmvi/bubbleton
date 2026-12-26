@@ -6,6 +6,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, sessions and presets with slow plugins open faster: up to four plugins load at once.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed
