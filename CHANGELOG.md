@@ -6,6 +6,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Tracks that play nothing use less CPU.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed

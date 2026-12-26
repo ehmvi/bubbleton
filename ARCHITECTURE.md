@@ -58,6 +58,9 @@ Shared state between threads:
   frames at both ends of the chain before the fader. After 30 seconds it skips the chain
   and feeds zeros to the sidechain histories. Audio, MIDI events, held notes and
   `Processor::is_busy` (learning or capturing) keep the chain running.
+  A strip whose audio is exactly zero at the input or after its chain, parked or not, also skips
+  the fader, the K-weighting filters (once their tail is gone) and summing. The result is the same
+  to the last bit: `RtStrip::zeros` tells the next bus that zeros were left out of its sum.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
 
