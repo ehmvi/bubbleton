@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     builtin::leveler::Leveler,
-    device::{DeviceRef, Param},
+    device::{DeviceRef, Param, Processor},
     model::Theme,
 };
 use eframe::egui::{self, Align2, Color32, CursorIcon, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, vec2};
@@ -20,6 +20,7 @@ pub(super) fn windows(app: &mut App, ctx: &egui::Context) {
         .with_inner_size([930.0, 315.0])
         .with_min_inner_size([496.0, 168.0])
         .with_resizable(true);
+    app.panel_ui.levelers.devices().for_each(|dev| app.rest_ui.shows(&dev));
     app.dirty |= app
         .panel_ui
         .levelers
@@ -137,6 +138,26 @@ fn meter_position(mode: usize, db: f32) -> f32 {
     }
 }
 
+/// Segments of the meter.
+const SEGMENTS: usize = 36;
+
+fn is_lit(mode: usize, position: f32, i: usize) -> bool {
+    if mode == 0 {
+        (i as f32 + 0.86) / SEGMENTS as f32 > position
+    } else {
+        (i as f32 + 0.1) / (SEGMENTS as f32) < position
+    }
+}
+
+/// All that the meter shows of the sound: its number in tenths, and how many segments are lit.
+pub(super) fn reading(leveler: &Leveler) -> (i32, usize) {
+    let mode = leveler.params().last().map_or(0, |meter| meter.get().round() as usize);
+    let db = meter_db(mode, leveler.meters());
+    let position = meter_position(mode, db);
+    let lit = (0..SEGMENTS).filter(|&i| is_lit(mode, position, i)).count();
+    ((db * 10.0).round() as i32, lit)
+}
+
 struct Display {
     p: Painter,
     layout: Layout,
@@ -240,10 +261,10 @@ impl Display {
         };
         let position = meter_position(mode, db);
         let top = |t: f32| layout.at(x + t * width, base - height - rise * (1.25 * t).min(1.0).sqrt());
-        for i in 0..36 {
-            let a = (i as f32 + 0.1) / 36.0;
-            let b = (i as f32 + 0.86) / 36.0;
-            let lit = if mode == 0 { b > position } else { a < position };
+        for i in 0..SEGMENTS {
+            let a = (i as f32 + 0.1) / SEGMENTS as f32;
+            let b = (i as f32 + 0.86) / SEGMENTS as f32;
+            let lit = is_lit(mode, position, i);
             let warn = if mode == 0 { a < 0.2 } else { b > meter_position(1, 0.0) };
             self.segment(
                 [

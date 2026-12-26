@@ -798,6 +798,21 @@ impl Backend {
         true
     }
 
+    /// True once [`Self::restart_wanted`], [`Self::follow_block`] or [`Self::devices_changed`]
+    /// has something to tell. For another thread; it takes nothing.
+    pub fn watch(&self) -> impl Fn() -> bool + Send + 'static {
+        let (st, block) = (self.st.clone(), self.info.block);
+        move || {
+            let now = st.frames.load(Ordering::Relaxed) as usize;
+            st.restart.load(Ordering::Relaxed) || st.changed.load(Ordering::Relaxed) || (now != 0 && now != block)
+        }
+    }
+
+    /// Ports of removed devices wait for the callback to leave them ([`Self::collect_program_ports`]).
+    pub fn ports_retiring(&self) -> bool {
+        !self.graveyard.is_empty()
+    }
+
     /// Match this exact client against PipeWire before using port serials.
     pub(crate) fn client_name(&self) -> &str {
         self.client().name()

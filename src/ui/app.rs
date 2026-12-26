@@ -538,7 +538,7 @@ impl App {
             && self
                 .core
                 .no_server
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+                .is_some_and(|t| t.elapsed() >= super::rest::SERVER_RETRY)
         {
             self.core.no_server = Some(Instant::now());
             // A server that has no playback device yet (a session manager still starting)
@@ -582,6 +582,12 @@ impl App {
         {
             self.save_session(false);
         }
+    }
+
+    /// Time until the audio server is looked for again, if one is missing.
+    pub(super) fn server_retry(&self) -> Option<Duration> {
+        let looked = self.core.no_server.filter(|_| self.audio.is_none())?;
+        Some(super::rest::SERVER_RETRY.saturating_sub(looked.elapsed()))
     }
 
     /// Tells when a plugin's process ended, and when the plugin runs again.

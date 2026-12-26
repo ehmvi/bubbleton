@@ -280,6 +280,11 @@ pub fn is_capturing() -> bool {
     matches!(STATE.load(Ordering::Acquire), ARMED | CAPTURING)
 }
 
+/// A capture runs, or its end still waits for [`ui_tick`].
+pub fn is_pending() -> bool {
+    STATE.load(Ordering::Acquire) != IDLE
+}
+
 /// Global capture status text shared by every IR Capture panel; "" before the first capture.
 pub fn status() -> String {
     SESSION.lock().status.clone()
@@ -548,13 +553,14 @@ impl Processor for IrCapture {
     }
 }
 
+/// The session is global: tests that run a capture, or need to know that none runs, take this lock.
+#[cfg(test)]
+pub static SERIAL: Mutex<()> = parking_lot::const_mutex(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{hex_decode, hex_encode};
-
-    /// The session is global: scenario tests take this lock.
-    static SERIAL: Mutex<()> = parking_lot::const_mutex(());
 
     fn dev(rate: f64, length: f32) -> IrCapture {
         let d = IrCapture::new();

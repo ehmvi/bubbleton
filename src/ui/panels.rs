@@ -56,6 +56,7 @@ pub struct State {
 /// Sets `app.dirty` when a value changes.
 pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef, loc: DevLoc, sidechain: Option<u32>) {
     poll_dialog(app, ui);
+    app.rest_ui.shows(dev);
     if dev.kind == DevKind::Leveler {
         app.dirty |= super::leveler::dashboard(ui, rect, dev);
         return;
@@ -239,13 +240,10 @@ fn voice_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, id: Id, dev: &DeviceRe
         );
         let mut track = Rect::from_min_max(pos2(f.center().x + 66., y - 5.), pos2(row.right(), y + 5.));
         painter.rect_filled(track, 1., col(t.panel));
-        let frac = (voice.removing() / -40.).clamp(0., 1.);
+        let frac = removing(voice);
         if frac > 0. {
             track.min.x = track.right() - frac * track.width();
             painter.rect_filled(track, 1., col(t.orange));
-        }
-        if dev.is_on() && app.audio.is_some() && ui.is_rect_visible(f) {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
     }
 }
@@ -420,16 +418,28 @@ fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, lo
     let db = if gain > 0.0 { 20.0 * gain.log10() } else { -70.0 };
     reduction.min.x = reduction.right() - reduction.width() * (db / -60.0).clamp(0.0, 1.0);
     painter.rect_filled(reduction, 0.0, col(t.orange));
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
+    if level > TRIGGER_FLOOR {
+        // It falls on its own. Sound and learning keep the regular frames going.
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
 }
+
+/// Length of the voice cleaner's Removing bar, in steps too small to see: it comes to rest while
+/// the value itself still creeps.
+pub(super) fn removing(voice: &VoiceCleaner) -> f32 {
+    (voice.removing() * (1000. / -40.)).round().clamp(0., 1000.) / 1000.
+}
+
+/// Bottom of the gate's Trigger bar in dB.
+const TRIGGER_FLOOR: f32 = -90.0;
 
 impl State {
     fn trigger_level(&mut self, key: usize, peak: f32, now: f64) -> f32 {
         // After 90 / 40 seconds even a full-scale peak has decayed to the floor.
         self.triggers.retain(|_, (_, last)| now - *last < 2.25);
-        let (level, last) = self.triggers.entry(key).or_insert((-90.0, now));
+        let (level, last) = self.triggers.entry(key).or_insert((TRIGGER_FLOOR, now));
         let db = 20.0 * peak.max(1e-5).log10();
-        *level = db.max(*level - 40.0 * (now - *last) as f32).clamp(-90.0, 0.0);
+        *level = db.max(*level - 40.0 * (now - *last) as f32).clamp(TRIGGER_FLOOR, 0.0);
         *last = now;
         *level
     }
@@ -972,7 +982,7 @@ mod tests {
         step(&mut app, vec![egui::Event::PointerMoved(status)]);
         assert!((0..40).any(|_| labels(&step(&mut app, vec![])).contains(&tip.as_str())));
         step(&mut app, vec![egui::Event::PointerGone]);
-        let width = (f.right() - 4. - f.center().x - 66.) * voice.removing() / -40.;
+        let width = (f.right() - 4. - f.center().x - 66.) * removing(voice);
         assert!(width > 0.);
         assert!(learned.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r)
             if r.rect.right()==f.right()-4. && r.rect.height()==10. && (r.rect.width()-width).abs()<0.001)));

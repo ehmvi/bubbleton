@@ -376,6 +376,18 @@ impl Backend {
             || self.requested_out != self.info.out_name && named(&self.requested_out, false).is_some()
     }
 
+    /// True once an audio unit asks for a restart. For another thread. The other changes are
+    /// polled once a second by the calls themselves.
+    pub fn watch(&self) -> impl Fn() -> bool + Send + 'static {
+        let restart = self.restart.clone();
+        move || restart.load(Ordering::Relaxed)
+    }
+
+    /// No ports are kept for the callback here.
+    pub fn ports_retiring(&self) -> bool {
+        false
+    }
+
     /// A ticked controller was plugged in or unplugged since `set_midi_inputs`, which the caller
     /// should then call again. Audio keeps running.
     pub fn midi_changed(&self) -> bool {
