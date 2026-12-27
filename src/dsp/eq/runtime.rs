@@ -119,6 +119,13 @@ impl Prepared {
         y
     }
 
+    #[cfg(test)]
+    pub(super) fn with_linear(linear: Linear) -> Self {
+        let mut plan = Self::new(Settings::default(), 48000.);
+        plan.linear = Some(linear);
+        plan
+    }
+
     /// Build a complete parameter change for one sample rate.
     pub fn new(mut settings: Settings, sr: f64) -> Self {
         settings.sanitize();

@@ -815,6 +815,249 @@ mod tests {
         assert!(x.iter().flatten().all(|v| (v - 1.).abs() < 1e-4));
     }
 
+    /// Small random generator (xorshift), so that a failing seed can be run again.
+    struct Random(u64);
+
+    impl Random {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15))
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 32) as usize * n) >> 32
+        }
+
+        /// A value in [-1, 1).
+        fn value(&mut self) -> f64 {
+            self.below(1 << 24) as f64 / (1 << 23) as f64 - 1.
+        }
+
+        fn settings(&mut self, resolution: usize) -> Settings {
+            let mut s = settings();
+            s.resolution = resolution;
+            s.bands.clear();
+            let places = [Place::Stereo, Place::Left, Place::Right, Place::Mid, Place::Side];
+            // Without Mid and Side bands there are two paths, with them four.
+            let places = &places[..[3, 5][self.below(2)]];
+            for _ in 0..self.below(6) {
+                s.bands.push(Band {
+                    place: places[self.below(places.len())],
+                    f: Filter {
+                        shape: Shape::ALL[self.below(Shape::ALL.len())],
+                        gain: 18. * self.value(),
+                        hz: 40. * 400f64.powf(0.5 + 0.5 * self.value()),
+                        q: 0.7 + 2. * self.value().abs(),
+                        ..Filter::default()
+                    },
+                    ..Band::default()
+                });
+            }
+            s
+        }
+
+        /// Stretches of noise, tones, silence, clicks and values that are no sound at all.
+        fn signal(&mut self, n: usize) -> Vec<f32> {
+            let mut x = Vec::with_capacity(n);
+            while x.len() < n {
+                let kind = self.below(6);
+                let (step, level) = (self.value().abs(), [1., 0.01][self.below(2)]);
+                for i in 0..(1 + self.below(6000)).min(n - x.len()) {
+                    x.push(match kind {
+                        0 | 1 => (level * self.value()) as f32,
+                        2 => (level * (step * i as f64).sin()) as f32,
+                        3 => 0.,
+                        4 => f32::from(u8::from(i % 777 == 0)),
+                        _ => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-40, 0.5][self.below(5)],
+                    });
+                }
+            }
+            x
+        }
+    }
+
+    /// When each kernel is heard, worked out from the rules alone: a new one starts to fade in
+    /// on the grid, one to two GRIDs after it comes and not before the fade that is running
+    /// ends. One that comes before the last is heard takes its place.
+    struct Model(Vec<(usize, usize)>);
+
+    impl Model {
+        fn install(&mut self, at: usize, kernel: usize) {
+            while self.0.last().is_some_and(|l| l.0 > at) {
+                self.0.pop();
+            }
+            let free = self.0.last().map_or(0, |l| l.0 + FADE);
+            self.0.push((free.max((at.div_ceil(GRID) + 1) * GRID), kernel));
+        }
+    }
+
+    struct Edit {
+        at: usize,
+        kernel: usize,
+        /// Installs it at once. Otherwise it waits for the engine, as in the device.
+        force: bool,
+    }
+
+    /// Runs a stream through the engine in blocks of the sizes `block` gives, and compares it
+    /// with f64 convolution. Returns the largest error, relative to `scale`.
+    fn compare(
+        taps: &[Vec<Vec<f32>>],
+        x: &[Vec<f32>; 2],
+        edits: &[Edit],
+        avx2: bool,
+        mut block: impl FnMut() -> usize,
+    ) -> f64 {
+        let plan = |kernel: usize| {
+            let mut linear = Linear::from_taps(&taps[kernel]);
+            linear.input.avx2 &= avx2;
+            for stage in &mut linear.input.stages {
+                stage.avx2 &= avx2;
+            }
+            Prepared::with_linear(linear)
+        };
+        let clean: [Vec<f32>; 2] = std::array::from_fn(|ch| {
+            let audible = |v: &f32| if v.is_normal() { *v } else { 0. };
+            x[ch].iter().map(audible).collect()
+        });
+        let mut y = x.clone();
+        let mut e = Engine::new(plan(0));
+        let mut model = Model(Vec::new());
+        let (mut pos, mut edits, mut slot) = (0, edits.iter().peekable(), None);
+        while pos < x[0].len() {
+            while let Some(edit) = edits.next_if(|e| e.at <= pos) {
+                slot = Some((plan(edit.kernel), edit));
+            }
+            if let Some((next, edit)) = &mut slot
+                && (edit.force || e.ready_for(next))
+            {
+                e.install(next);
+                model.install(pos, edit.kernel);
+                slot = None;
+            }
+            let mut end = (pos + block()).min(x[0].len());
+            if let Some(edit) = edits.peek() {
+                end = end.min(edit.at);
+            }
+            let [l, r] = &mut y;
+            e.process(&mut l[pos..end], &mut r[pos..end]);
+            pos = end;
+        }
+        let kernels: Vec<_> = taps.iter().map(|t| reference(t, &clean)).collect();
+        // Rounding noise of f32 grows with the peak and with the strongest path.
+        let gain = |h: &Vec<f32>| h.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
+        let (mut worst, mut scale) = (0f64, taps.iter().flatten().map(gain).fold(1., f64::max));
+        for ch in 0..2 {
+            let mut heard = model.0.iter().peekable();
+            let (mut from, mut to, mut start) = (0, 0, 0);
+            for i in 0..y[ch].len() {
+                if let Some(&(at, kernel)) = heard.next_if(|h| h.0 == i) {
+                    (from, to, start) = (to, kernel, at);
+                }
+                let (a, b) = (kernels[from][ch][i], kernels[to][ch][i]);
+                let expected = a + (b - a) * ((i - start) as f64 / FADE as f64).min(1.);
+                worst = worst.max((f64::from(y[ch][i]) - expected).abs());
+                assert!(y[ch][i].is_finite());
+                scale = scale.max(expected.abs());
+            }
+        }
+        worst / scale
+    }
+
+    fn random_stream(seed: u64, avx2: bool) -> f64 {
+        let mut rng = Random::new(seed);
+        let resolution = seed as usize % 5;
+        let sr = [44100., 48000., 96000., 192000.][rng.below(4)];
+        let taps: Vec<_> = (0..3).map(|_| impulses(&rng.settings(resolution), sr)).collect();
+        let n = (4096 << resolution) + 8192 + rng.below(16384);
+        let mut x = [rng.signal(n), rng.signal(n)];
+        if rng.below(4) == 0 {
+            x[rng.below(2)].fill(0.);
+        }
+        // From rare edits to several within one build. Every other stream only takes them
+        // when the engine is ready.
+        let (gap, force) = ([200, 1500, 6000][rng.below(3)].max(n / 100), rng.below(2) == 0);
+        let mut edits = Vec::new();
+        let mut at = rng.below(gap);
+        while at < n {
+            edits.push(Edit {
+                at,
+                kernel: rng.below(taps.len()),
+                force,
+            });
+            at += 1 + rng.below(2 * gap);
+        }
+        let most = [8, 64, 200, 5000][rng.below(4)];
+        // The reference itself, against the plain sum.
+        let h = &taps[1][0];
+        let clean: Vec<f32> = x[0].iter().map(|v| if v.is_normal() { *v } else { 0. }).collect();
+        let fast = convolve(&clean, h);
+        for _ in 0..8 {
+            let i = rng.below(n);
+            let sum: f64 = (0..h.len().min(i + 1))
+                .map(|k| f64::from(h[k]) * f64::from(clean[i - k]))
+                .sum();
+            assert!((fast[i] - sum).abs() < 1e-9 * (1. + sum.abs()), "seed {seed}");
+        }
+        compare(&taps, &x, &edits, avx2, || 1 + rng.below(most))
+    }
+
+    fn random_streams(seeds: Range<u64>) {
+        for seed in seeds {
+            for avx2 in [true, false] {
+                let error = random_stream(seed, avx2);
+                assert!(error < 2e-6, "seed {seed}, AVX2 {avx2}: {error:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loud_channel_adds_no_noise_to_a_boosted_silent_one() {
+        let mut s = settings();
+        s.bands[0].place = Place::Left;
+        s.bands[0].f.gain = 36.;
+        s.bands[0].f.q = 0.3;
+        let mut e = Engine::new(Prepared::new(s, 48000.));
+        let mut l = vec![0.; 40000];
+        e.process(&mut l, &mut noise(40000, 1));
+        let peak = l.iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!(peak < 1e-6, "{peak:e}");
+    }
+
+    #[test]
+    fn random_streams_match_direct_convolution() {
+        random_streams(0..30);
+    }
+
+    /// `EQ_SEEDS=1000..50000 cargo test --release --lib many_random -- --ignored`
+    #[test]
+    #[ignore = "takes long"]
+    fn many_random_streams_match_direct_convolution() {
+        let seeds = std::env::var("EQ_SEEDS").unwrap_or("40..2000".into());
+        let (a, b) = seeds.split_once("..").unwrap();
+        random_streams(a.parse().unwrap()..b.parse().unwrap());
+    }
+
+    /// An edit at every sample of the grid, in all three stages and with four paths.
+    #[test]
+    fn edits_match_direct_convolution_at_every_phase_of_the_grid() {
+        let taps: Vec<_> = matrix(3).iter().map(|s| impulses(s, 48000.)).collect();
+        let edits: Vec<_> = (0..GRID)
+            .map(|i| Edit {
+                at: 5000 + i * (FADE + 3 * GRID + 1),
+                kernel: 1 - i % 2,
+                force: true,
+            })
+            .collect();
+        let n = edits[GRID - 1].at + FADE + 2 * GRID;
+        let x = [noise(n, 1), noise(n, 2)];
+        for avx2 in [true, false] {
+            let error = compare(&taps, &x, &edits, avx2, || 64);
+            assert!(error < 2e-6, "AVX2 {avx2}: {error:e}");
+        }
+    }
+
     /// The kernel's Tukey window tapers the outer 10 % at each end (eq-phase-modes.md §2.2.3).
     #[test]
     fn kernel_tapers_its_outer_tenth() {
