@@ -24,6 +24,7 @@ has to keep.
 | `plugin::vst3`, `vst3_host` | VST3 hosting |
 | `plugin::clap`, `clap_abi`, `clap_host` | CLAP 1.2 devices, C interface and host callbacks |
 | `plugin::scan` | plugin scan and cache |
+| `plugin::pool` | loads several plugins at once |
 | `plugin::isolated` | Linux: each plugin in a process of its own, behind the `Processor` trait. `shared` is the memory and the messages, `child` the plugin's process, `rt` the audio thread's side |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
@@ -231,6 +232,13 @@ Shared state between threads:
       and the audio thread would pay for it.
     - Not covered: damage outside the process (the X server, the GPU driver, files) and
       plugins whose instances share data inside one process.
+    - Up to four plugins load at once (session, preset, undo, paste, racks), one less than there
+      are processors. One that takes longer than a second no longer counts, so a hung plugin does
+      not hold up the others. Without isolation, plugins load one after another.
+    - Plugins that may share licence or settings files take turns: those of one vendor, and all
+      Windows plugins behind yabridge, which share a Wine prefix. The vendor is the folder, the
+      CLAP id or the VST3 `moduleinfo.json`. A plugin without any of these takes turns with every
+      other native plugin, but not for longer than 3 s.
     - Library tests load plugins in the test process. `tests/isolation.rs` covers this module.
 18. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
     `Session::seen_version`. On startup with an existing session, the "What's new" window shows
