@@ -403,6 +403,49 @@ mod tests {
     }
 
     #[test]
+    fn prepare_during_a_linear_phase_edit_starts_afresh() {
+        let settings = |hz: f64| Settings {
+            mode: Mode::LinearPhase,
+            resolution: 3,
+            bands: vec![Band {
+                f: Filter {
+                    hz,
+                    gain: 12.,
+                    ..Filter::default()
+                },
+                ..Band::default()
+            }],
+            ..Settings::default()
+        };
+        let run = |eq: &Eq, blocks: usize| -> Vec<u32> {
+            let mut out = Vec::new();
+            for k in 0..blocks {
+                let mut l: [f32; 96] = std::array::from_fn(|i| ((k * 96 + i) as f32 * 0.37).sin());
+                let mut r = l.map(|x| -0.5 * x);
+                eq.process(&mut l, &mut r);
+                out.extend(l.iter().chain(&r).map(|x| x.to_bits()));
+            }
+            out
+        };
+        let fresh = Eq::new();
+        fresh.set_settings(settings(500.));
+        fresh.prepare(96000., 96);
+        let want = run(&fresh, 400);
+        // Before, during and after the build and the fade of an edit.
+        for blocks in [0, 1, 2, 5, 20, 40] {
+            let eq = Eq::new();
+            eq.set_settings(settings(1000.));
+            eq.prepare(48000., 96);
+            run(&eq, 100);
+            eq.set_settings(settings(500.));
+            assert!(eq.wait_for_build(Duration::from_secs(10)));
+            run(&eq, blocks);
+            eq.prepare(96000., 96);
+            assert!(run(&eq, 400) == want, "after {blocks} blocks");
+        }
+    }
+
+    #[test]
     fn detector_and_spectral_processing_ignore_host_block_size() {
         for hq in [false, true] {
             let eq = Eq::new();
