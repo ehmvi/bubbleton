@@ -183,9 +183,9 @@ impl Engine {
         }
     }
 
-    /// Allow a fade to finish before accepting another linear-phase edit.
+    /// Whether to install an edit now. In linear phase, one fade ends before the next starts.
     pub fn ready_for(&self, next: &Prepared) -> bool {
-        next.linear.is_none() || !self.plan.linear.as_ref().is_some_and(Linear::fading)
+        next.linear.is_none() || self.plan.linear.as_ref().is_none_or(Linear::ready)
     }
 
     /// Swap a prepared edit with the current plan. Leave the old storage with the caller.

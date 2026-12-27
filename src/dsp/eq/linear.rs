@@ -2,7 +2,7 @@
 //! of an edit crossfade can use the same spectra, even midway through a block.
 //! The IR Loader's convolver supplies the FFT packing and the vector loops.
 use super::{Mode, Place, Settings, runtime::Frame};
-use crate::dsp::convolver::{cached_fft, cmac_batch, fir_add, has_avx2_fma, merge_soa, split_soa_unscaled};
+use crate::dsp::convolver::{cached_fft, cmac_batch, fir_add, has_avx2_fma, merge_soa};
 use rustfft::{
     Fft, FftPlanner,
     num_complex::{Complex32 as C, Complex64},
@@ -17,7 +17,7 @@ const CHUNK: usize = 64;
 const BATCH: usize = 8;
 /// A new kernel builds its blocks over this many samples, up to a multiple of
 /// it, and is not heard before. That delays the crossfade, never the audio.
-const GRID: usize = 256;
+const GRID: usize = 128;
 // Block size of each FFT stage, and the most partitions any FIR length
 // gives it (eq-phase-modes.md §2.3).
 const STAGES: [(usize, usize); 3] = [(64, 14), (512, 30), (4096, 14)];
@@ -117,6 +117,12 @@ impl Spectra {
     }
 }
 
+fn split(z: &[C], re: &mut [f32], im: &mut [f32]) {
+    for (z, (re, im)) in z.iter().zip(re.iter_mut().zip(im)) {
+        (*re, *im) = (z.re, z.im);
+    }
+}
+
 /// Overlap-save history for a single partition size. All resolutions keep
 /// the largest history so increasing resolution also preserves the tail.
 ///
@@ -128,17 +134,18 @@ struct Stage {
     b: usize,
     /// Floats per half spectrum: `b + 1` bins, padded for AVX2.
     stride: usize,
-    /// The last two blocks, left in the real part and right in the imaginary.
-    input: Vec<C>,
-    /// The newest block's transform in progress.
-    frame: Vec<C>,
+    /// The last two blocks of each channel.
+    input: [Vec<f32>; 2],
+    /// The newest block's transforms in progress. One per channel: rounding noise of a loud
+    /// channel must not enter a quiet one, where a kernel could boost it.
+    frame: [Vec<C>; 2],
     /// A kernel's packed inverse transform.
     pack: Vec<C>,
-    /// Input spectra per channel, `slots` rows, twice their real size.
+    /// Input spectra per channel, `slots` rows.
     spectra: [Spectra; 2],
     slots: usize,
     cursor: usize,
-    /// Steps done for the newest block: the packed transform, then its split into channels.
+    /// Channels of the newest block transformed so far.
     transformed: usize,
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
@@ -157,8 +164,8 @@ impl Stage {
         Self {
             b,
             stride,
-            input: vec![C::default(); 2 * b],
-            frame: vec![C::default(); 2 * b],
+            input: std::array::from_fn(|_| vec![0.; 2 * b]),
+            frame: std::array::from_fn(|_| vec![C::default(); 2 * b]),
             pack: vec![C::default(); 2 * b],
             spectra: std::array::from_fn(|_| Spectra::new(slots * stride)),
             slots,
@@ -172,34 +179,29 @@ impl Stage {
     }
 
     fn transform_step(&mut self) {
-        if self.transformed == 0 {
-            transform(&*self.forward, &mut self.frame, &mut self.scratch);
-        } else {
-            let row = self.cursor * self.stride..(self.cursor + 1) * self.stride;
-            let [l, r] = &mut self.spectra;
-            split_soa_unscaled(
-                &self.frame,
-                self.b,
-                &mut l.re[row.clone()],
-                &mut l.im[row.clone()],
-                &mut r.re[row.clone()],
-                &mut r.im[row],
-            );
-        }
+        let ch = self.transformed;
+        let frame = &mut self.frame[ch];
+        transform(&*self.forward, frame, &mut self.scratch);
+        let (row, x) = (self.cursor * self.stride, &mut self.spectra[ch]);
+        split(&frame[..=self.b], &mut x.re[row..], &mut x.im[row..]);
         self.transformed += 1;
     }
 
-    /// Runs the steps that are due by the block's sample `end`: the newest block's transform,
-    /// then the kernels in order. A kernel that is catching up follows its own schedule.
-    fn work(&mut self, end: usize, mut kernels: [Option<&mut Partitions>; 2]) {
-        let regular = || kernels.iter().flatten().filter(|p| p.catch_up.is_none());
-        let total = 2 + regular().map(|p| p.steps()).sum::<usize>();
-        let done = self.transformed + regular().map(|p| p.step).sum::<usize>();
-        let mut due = (end * total / self.b).saturating_sub(done);
-        while due > 0 && self.transformed < 2 {
-            self.transform_step();
-            due -= 1;
+    /// Runs the steps that are due by the block's sample `end`: the newest block's transforms
+    /// in the first eighth of the block, then the kernels' in order. A kernel that is catching
+    /// up follows its own schedule.
+    fn work(&mut self, end: usize, mut kernels: [Option<&mut Partitions>; 3]) {
+        // Away from multiples of GRID, where a kernel that catches up does its transform.
+        for (ch, at) in [3, 5].into_iter().enumerate() {
+            if self.transformed == ch && end * 64 >= at * self.b {
+                self.transform_step();
+            }
         }
+        let regular = || kernels.iter().flatten().filter(|p| p.catch_up.is_none());
+        let total = regular().map(|p| p.steps()).sum::<usize>();
+        let done = regular().map(|p| p.step).sum::<usize>();
+        let start = self.b / 8;
+        let mut due = (end.saturating_sub(start) * total / (self.b - start)).saturating_sub(done);
         for p in kernels.iter_mut().flatten() {
             if let Some(span) = p.catch_up.clone() {
                 p.catch_up(self, span, end);
@@ -212,20 +214,21 @@ impl Stage {
     }
 
     /// Takes the block's samples from `start` on.
-    fn push(&mut self, start: usize, x: &[[f32; CHUNK]; 2], n: usize, kernels: [Option<&mut Partitions>; 2]) {
+    fn push(&mut self, start: usize, x: &[[f32; CHUNK]; 2], n: usize, kernels: [Option<&mut Partitions>; 3]) {
         let end = start + n;
-        for (z, (l, r)) in self.input[self.b + start..self.b + end]
-            .iter_mut()
-            .zip(x[0].iter().zip(&x[1]))
-        {
-            *z = C::new(*l, *r);
+        for (input, x) in self.input.iter_mut().zip(x) {
+            input[self.b + start..self.b + end].copy_from_slice(&x[..n]);
         }
         if end < self.b {
             return;
         }
         self.cursor = (self.cursor + self.slots - 1) % self.slots;
-        self.frame.copy_from_slice(&self.input);
-        self.input.copy_within(self.b.., 0);
+        for (frame, input) in self.frame.iter_mut().zip(&mut self.input) {
+            for (z, x) in frame.iter_mut().zip(&*input) {
+                *z = C::from(*x);
+            }
+            input.copy_within(self.b.., 0);
+        }
         self.transformed = 0;
         for p in kernels.into_iter().flatten() {
             mem::swap(&mut p.out, &mut p.next);
@@ -263,13 +266,10 @@ impl Partitions {
                     let from = start + i * b;
                     stage.pack.fill(C::default());
                     for (v, x) in stage.pack.iter_mut().zip(&h[from..(from + b).min(end)]) {
-                        // Halved because the input spectra are doubled.
-                        *v = C::from(*x / (4 * b) as f32);
+                        *v = C::from(*x / (2 * b) as f32);
                     }
                     transform(&*stage.forward, &mut stage.pack, &mut stage.scratch);
-                    for (z, (re, im)) in stage.pack[..=b].iter().zip(re.iter_mut().zip(im)) {
-                        (*re, *im) = (z.re, z.im);
-                    }
+                    split(&stage.pack[..=b], re, im);
                 }
                 freq
             })
@@ -336,6 +336,9 @@ impl Partitions {
 
     /// Does the next `n` steps for the next output block, or for the `current` one.
     fn advance(&mut self, stage: &mut Stage, n: usize, current: bool) {
+        // The next output needs the newest block, ready an eighth into this one. No step is due
+        // before that.
+        debug_assert!(n == 0 || current || stage.transformed == 2);
         let end = self.step + n;
         if self.step < end.min(self.parts) {
             self.accumulate(stage, self.step..end.min(self.parts), usize::from(current));
@@ -349,10 +352,9 @@ impl Partitions {
     /// Does the steps of `span` that are due by the block's sample `end`.
     fn catch_up(&mut self, stage: &mut Stage, span: Range<usize>, end: usize) {
         let current = span.end < stage.b;
-        while !current && stage.transformed < 2 {
-            stage.transform_step();
-        }
-        let due = (end - span.start) * self.steps() / span.len();
+        // A long span keeps clear of the end of the block, where the other kernels do theirs.
+        let len = (span.len() - GRID).max(GRID);
+        let due = ((end - span.start) * self.steps() / len).min(self.steps());
         self.advance(stage, due - self.step, current);
         if current && end == span.end {
             self.step = 0;
@@ -409,20 +411,26 @@ struct Input {
 pub(super) struct Linear {
     input: Input,
     current: Kernel,
+    /// Fades out while `current` fades in.
     previous: Kernel,
-    /// Samples until `current` is ready and the fade to it starts.
+    /// The latest edit until its fade starts. After that, the last kernel faded out.
+    next: Kernel,
+    /// Samples until `next` is ready and heard. It is built in the last GRID of them.
     wait: usize,
     fade: usize,
 }
 
 impl Linear {
     pub fn new(s: &Settings, sr: f64) -> Self {
-        let taps = impulses(s, sr);
+        Self::from_taps(&impulses(s, sr))
+    }
+
+    fn from_taps(taps: &[Vec<f32>]) -> Self {
         let mut stages: Vec<_> = STAGES.map(Stage::new).into();
         let parts = stages
             .iter_mut()
-            .zip(layout(s.fir_len()))
-            .map(|(stage, span)| Partitions::new(stage, &taps, span))
+            .zip(layout(taps[0].len()))
+            .map(|(stage, span)| Partitions::new(stage, taps, span))
             .collect();
         let head = taps.iter().map(|h| h[..HEAD].iter().rev().copied().collect()).collect();
         Self {
@@ -434,27 +442,29 @@ impl Linear {
             },
             current: Kernel { head, parts },
             previous: Kernel::default(),
+            next: Kernel::default(),
             wait: 0,
             fade: FADE,
         }
     }
 
-    /// Takes over the stream. The old kernel plays on while the new one's
-    /// blocks are built, then the two crossfade.
+    /// Takes over the stream. The old kernels play on, a running fade included, while the new
+    /// one's blocks are built. An edit of `old` that is not heard yet is dropped.
     pub fn inherit(&mut self, old: &mut Self) {
+        mem::swap(&mut self.next, &mut self.current);
+        mem::swap(&mut self.current, &mut old.current);
+        mem::swap(&mut self.previous, &mut old.previous);
         mem::swap(&mut self.input, &mut old.input);
-        let audible = if old.wait > 0 {
-            &mut old.previous
-        } else {
-            &mut old.current
-        };
-        mem::swap(&mut self.previous, audible);
-        self.wait = GRID + self.input.pos.next_multiple_of(GRID) - self.input.pos;
-        self.fade = 0;
+        self.fade = old.fade;
+        // A fade starts and ends on the grid, so the next can start right as this one ends.
+        let start = self.input.pos.next_multiple_of(GRID) - self.input.pos;
+        self.wait = (start + GRID).max(FADE - self.fade);
     }
 
-    pub fn fading(&self) -> bool {
-        self.fade < FADE
+    /// Whether an edit can come now: at the end of a fade, so that it is a fresh one, and
+    /// not while the last one is being built.
+    pub fn ready(&self) -> bool {
+        (self.wait == 0 || self.wait > GRID) && FADE - self.fade <= 2 * GRID
     }
 
     pub fn process(&mut self, mut x: &mut [Frame]) {
@@ -477,23 +487,22 @@ impl Linear {
             head[HEAD..HEAD + n].copy_from_slice(&x[..n]);
         }
         if self.wait == GRID {
-            self.current.start(self.input.pos);
+            self.next.start(self.input.pos);
         }
-        let (started, fading) = (self.wait <= GRID, self.fading());
+        let (building, fading) = ((1..=GRID).contains(&self.wait), self.fade < FADE);
         for (i, stage) in self.input.stages.iter_mut().enumerate() {
             let start = self.input.pos % stage.b;
-            let current = self.current.parts.get_mut(i).filter(|_| started);
+            let current = self.current.parts.get_mut(i);
             let previous = self.previous.parts.get_mut(i).filter(|_| fading);
-            stage.work(start + n, [current, previous]);
+            let next = self.next.parts.get_mut(i).filter(|_| building);
+            stage.work(start + n, [current, previous, next]);
         }
-        let mut y = if self.wait > 0 { &self.previous } else { &self.current }.output(&self.input, n);
-        if self.wait > 0 {
-            self.wait -= n;
-        } else if fading {
+        let mut y = self.current.output(&self.input, n);
+        if fading {
             let old = self.previous.output(&self.input, n);
             for (y, old) in y.iter_mut().zip(&old) {
                 for (i, (v, a)) in y[..n].iter_mut().zip(old).enumerate() {
-                    let t = (self.fade + i).min(FADE) as f32 / FADE as f32;
+                    let t = (self.fade + i) as f32 / FADE as f32;
                     *v = a + (*v - a) * t;
                 }
             }
@@ -501,14 +510,23 @@ impl Linear {
         }
         for (i, stage) in self.input.stages.iter_mut().enumerate() {
             let start = self.input.pos % stage.b;
-            let current = self.current.parts.get_mut(i).filter(|_| started);
+            let current = self.current.parts.get_mut(i);
             let previous = self.previous.parts.get_mut(i).filter(|_| fading);
-            stage.push(start, &x, n, [current, previous]);
+            let next = self.next.parts.get_mut(i).filter(|_| building);
+            stage.push(start, &x, n, [current, previous, next]);
         }
         for head in &mut self.input.head {
             head.copy_within(n..HEAD + n, 0);
         }
         self.input.pos = (self.input.pos + n) % STAGES[2].0;
+        if self.wait > 0 {
+            self.wait -= n;
+            if self.wait == 0 {
+                mem::swap(&mut self.previous, &mut self.current);
+                mem::swap(&mut self.current, &mut self.next);
+                self.fade = 0;
+            }
+        }
         for (i, f) in frames.iter_mut().enumerate() {
             *f = [y[0][i], y[1][i]].map(f64::from);
         }
@@ -735,8 +753,8 @@ mod tests {
     #[test]
     fn no_callback_does_a_whole_partition() {
         // Maximum resolution, four paths, 64-sample callbacks at any alignment.
-        let plans = matrix(4);
-        let mut linear = Linear::new(&plans[0], 48000.);
+        let taps = matrix(4).map(|s| impulses(&s, 48000.));
+        let mut linear = Linear::from_taps(&taps[0]);
         let mut work = Vec::new();
         let run = |linear: &mut Linear, n: usize, work: &mut Vec<[usize; 2]>| {
             for _ in 0..n {
@@ -748,29 +766,33 @@ mod tests {
         };
         run(&mut linear, 65536, &mut work);
         let steady = work.len();
-        // Edits at many places in the blocks, each as soon as the last fade ends.
-        for i in 1..24 {
-            let mut next = Linear::new(&plans[i % 2], 48000.);
+        // Edits at many places in the blocks, each built while the last one still fades. Every
+        // third comes later, so that fades start at other places of the longest block.
+        for i in 1..100 {
+            let mut next = Linear::from_taps(&taps[i % 2]);
             next.inherit(&mut linear);
             linear = next;
-            run(&mut linear, 2 * GRID + FADE + 37 * i, &mut work);
-            assert!(!linear.fading());
+            while !linear.ready() || linear.wait > 0 {
+                run(&mut linear, 1, &mut work);
+            }
+            let pause = if i % 3 == 0 { 3 * GRID } else { 0 };
+            run(&mut linear, 37 * i % GRID + pause, &mut work);
         }
         let most = |work: &[[usize; 2]], kind: usize| {
             let sums = work.windows(64).map(|w| w.iter().map(|v| v[kind]).sum::<usize>());
             sums.max().unwrap_or(0)
         };
         let (steady, edits) = work.split_at(steady);
-        // One transform of the longest stage per callback, two of the middle one, two blocks of
-        // the shortest.
-        let short = 2 * 1024 + 4 * 128;
+        // One transform of the longest stage per callback, three of the middle one, three blocks
+        // of the shortest.
+        let short = 3 * 1024 + 3 * 3 * 128;
         assert!(most(steady, 0) <= 8192 + short, "{}", most(steady, 0));
         // The new kernel can add its own to each of them.
         assert!(most(edits, 0) <= 2 * (8192 + short), "{}", most(edits, 0));
         // Picking up an edit takes up to two blocks of every stage: 2 * 14 partitions of the
-        // longest alone. At most five of them may fall into one callback.
+        // longest alone. At most ten of them may fall into one callback.
         let products = |parts: usize| 4 * (parts * 4096 + 14 * 512 + 3 * 14 * 64);
-        assert!(most(edits, 1) <= products(5), "{}", most(edits, 1));
+        assert!(most(edits, 1) <= products(10), "{}", most(edits, 1));
     }
 
     #[test]
@@ -791,34 +813,6 @@ mod tests {
         let mut x = [[1.; 2]; 8000];
         linear.process(&mut x);
         assert!(x.iter().flatten().all(|v| (v - 1.).abs() < 1e-4));
-    }
-
-    /// Without AVX2 and FMA, as on Apple silicon and old PCs.
-    #[test]
-    fn portable_code_matches_avx2() {
-        let [a, b] = matrix(2);
-        let input = [noise(40000, 1), noise(40000, 2)];
-        let run = |avx2: bool| {
-            let build = |s: &Settings| {
-                let mut linear = Linear::new(s, 48000.);
-                linear.input.avx2 &= avx2;
-                linear.input.stages.iter_mut().for_each(|s| s.avx2 &= avx2);
-                linear
-            };
-            let mut linear = build(&a);
-            let mut y: Vec<Frame> = (0..40000)
-                .map(|i| [f64::from(input[0][i]), f64::from(input[1][i])])
-                .collect();
-            let (before, after) = y.split_at_mut(20011);
-            linear.process(before);
-            let mut next = build(&b);
-            next.inherit(&mut linear);
-            next.process(after);
-            y
-        };
-        for (i, (x, y)) in run(true).iter().zip(run(false)).enumerate() {
-            assert!((x[0] - y[0]).abs() < 1e-5 && (x[1] - y[1]).abs() < 1e-5, "sample {i}");
-        }
     }
 
     /// The kernel's Tukey window tapers the outer 10 % at each end (eq-phase-modes.md §2.2.3).

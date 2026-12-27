@@ -290,7 +290,7 @@ impl Stage {
 
 /// Splits the spectrum `z` of a packed signal (left real, right imaginary) into unscaled half
 /// spectra (`2 * X`, bins `0..=b`) in split real/imag arrays.
-pub(super) fn split_soa_unscaled(
+fn split_soa_unscaled(
     z: &[Complex32],
     b: usize,
     l_re: &mut [f32],
