@@ -8,8 +8,7 @@ What changed in each version of Bubbleton. The format follows
 
 ### Changed
 
-- On Linux, sound plays on with hardly a gap when you choose a smaller buffer size, or go back up to
-  the size audio started with.
+- On Linux, choosing another buffer size interrupts the sound for a shorter time.
 
 ## [0.5.1] - 2026-12-26
 

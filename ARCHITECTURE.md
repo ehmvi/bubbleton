@@ -170,12 +170,13 @@ Shared state between threads:
     - audio restarts by itself when the server's sample rate changes, when the server comes back
       or gets its first output device;
     - on Linux another program may change the buffer size while audio runs, without a restart.
-      Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
+      Devices and the engine stay prepared for the size they had (`Backend::max_block`).
       The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that
       runs. The session keeps the chosen size, and our own request takes effect again when the
-      other program lets go. A size chosen in Settings takes the same path (`App::apply_audio`), up
-      to the size audio started with. Audio restarts for a larger one, during an IR capture, and
-      when the server does not run the size within 100 ms;
+      other program lets go. A size chosen in Settings also keeps the connection
+      (`App::apply_audio`), but devices and the engine are prepared for it as after a restart.
+      Audio restarts when the server does not run that size within 100 ms, or ran another size
+      than the chosen one before;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
     - without a tray host, hiding minimises; plugin editor windows are unmapped while the

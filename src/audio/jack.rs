@@ -779,8 +779,8 @@ impl Backend {
         &self.info
     }
 
-    /// The size this backend started with. Devices and the engine are prepared for it, and
-    /// longer callbacks are cut into pieces of it.
+    /// The size this backend started with, or that [`Backend::set_block`] set last. Devices and
+    /// the engine are prepared for it, and longer callbacks are cut into pieces of it.
     pub fn max_block(&self) -> usize {
         self.max_block
     }
@@ -798,11 +798,11 @@ impl Backend {
         true
     }
 
-    /// Changes the buffer size while audio plays on. False when that takes a restart: a size above
-    /// `max_block`, the server's own size (0), or a server that does not run the size within a
-    /// tenth of a second.
+    /// Changes the buffer size on the running connection. Devices and the engine then have to be
+    /// prepared for the new [`Backend::max_block`]. False when that takes a restart: for the
+    /// server's own size (0), or a server that does not run the size within a tenth of a second.
     pub fn set_block(&mut self, block: usize) -> bool {
-        if block == 0 || block > self.max_block || self.client().set_buffer_size(block as Frames).is_err() {
+        if block == 0 || self.client().set_buffer_size(block as Frames).is_err() {
             return false;
         }
         let t0 = Instant::now();
@@ -813,6 +813,7 @@ impl Backend {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.follow_block();
+        self.max_block = block;
         true
     }
 
