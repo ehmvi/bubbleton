@@ -5,7 +5,11 @@ pub mod programs;
 #[cfg(target_os = "linux")]
 mod pw;
 #[cfg(target_os = "linux")]
+mod wait;
+#[cfg(target_os = "linux")]
 pub use jack::*;
+#[cfg(target_os = "linux")]
+pub use wait::{Mains, Wait};
 
 #[cfg(any(target_os = "macos", test))]
 mod bridge;

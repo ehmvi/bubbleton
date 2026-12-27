@@ -145,6 +145,8 @@ fn write_via(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let res = (|| {
         let mut f = std::fs::File::create(tmp)?;
+        #[cfg(test)]
+        fault::strike(path, &mut f, bytes)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(tmp, path)
@@ -188,6 +190,54 @@ pub fn save_session_to(path: &Path, s: &Session) -> std::io::Result<()> {
     }
     // `session.tmp`, as the original names it (data-model 2.1).
     write_via(path, &path.with_extension("tmp"), &serde_json::to_vec(s)?)
+}
+
+/// Bad disks for tests: what the next writes of a file meet, in order.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::io::{Error, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Fault {
+        Slow(std::time::Duration),
+        /// Half the file is written, then the disk is full.
+        Full,
+        /// Half the file is written, then an autosave's thread panics. Others go on.
+        Die,
+    }
+
+    static NEXT: Mutex<Vec<(PathBuf, Fault)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(path: &Path, fault: Fault) {
+        NEXT.lock().unwrap().push((path.into(), fault));
+    }
+
+    pub(crate) fn clear(path: &Path) {
+        NEXT.lock().unwrap().retain(|(p, _)| p != path);
+    }
+
+    pub(super) fn strike(path: &Path, f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        let next = {
+            let mut next = NEXT.lock().unwrap();
+            let i = next.iter().position(|(p, _)| p == path);
+            i.map(|i| next.remove(i).1)
+        };
+        match next {
+            Some(Fault::Slow(time)) => std::thread::sleep(time),
+            Some(Fault::Full) => {
+                f.write_all(&bytes[..bytes.len() / 2])?;
+                return Err(Error::from_raw_os_error(libc::ENOSPC));
+            }
+            Some(Fault::Die) if std::thread::current().name() == Some("autosave") => {
+                f.write_all(&bytes[..bytes.len() / 2])?;
+                panic!("autosave panic (expected by this test)");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Preset names (file stems of `*.json` in the presets folder), sorted.

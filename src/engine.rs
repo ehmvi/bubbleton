@@ -23,6 +23,15 @@ fn above_silence(l: &[f32], r: &[f32]) -> bool {
     l.iter().chain(r).any(|x| x.abs() > SILENCE)
 }
 
+/// Every sample is exactly +0.0. Stops at the first other sample, so a live signal costs next to
+/// nothing. -0.0 does not count: adding +0.0 to it changes its bits, so it is not "nothing".
+fn all_zero(l: &[f32], r: &[f32]) -> bool {
+    [l, r].iter().all(|x| {
+        let (chunks, rest) = x.as_chunks::<16>();
+        chunks.iter().all(|c| c.iter().fold(0, |a, v| a | v.to_bits()) == 0) && rest.iter().all(|v| v.to_bits() == 0)
+    })
+}
+
 /// Lock-free meter cells of one strip, written by the engine and read by the UI. The cells
 /// belong to the UI strip (`ui::Channel::meter`) and survive engine rebuilds.
 pub struct Meter {
@@ -415,8 +424,12 @@ struct RtStrip {
     meter: Arc<Meter>,
     l: Vec<f32>,
     r: Vec<f32>,
-    /// True during a sub-block once non-silent audio has been written into `l`/`r`.
+    /// True during a sub-block once audio has been written into `l`/`r`. False after the chain
+    /// when that audio is exactly zero, so that nothing downstream works on it.
     has_signal: bool,
+    /// Exact zeros belong in this strip's sum but were not added yet (see
+    /// [`RtStrip::add_skipped_zeros`]). Without `has_signal`: the audio is nothing but zeros.
+    zeros: bool,
     /// Consecutive frames with quiet chain input and output, even when parking is disabled.
     silent_samples: u64,
     /// Current fader gains L/R (ramp state).
@@ -512,6 +525,7 @@ impl RtStrip {
             l: vec![0.0; max_block],
             r: vec![0.0; max_block],
             has_signal: false,
+            zeros: false,
             silent_samples: 0,
             cur: [0.0; 2],
             lufs: crate::dsp::lufs::Lufs::new(sr),
@@ -551,15 +565,36 @@ impl RtStrip {
         pre
     }
 
+    /// Adds the zeros that silent strips left out of this sum, once for all of them. That still
+    /// turns -0.0 into +0.0 and flushes denormals, and devices must get the bits of the full
+    /// sum. Its place in the sum matters for the same reason: call it before adding a signal.
+    fn add_skipped_zeros(&mut self, m: usize) {
+        if !self.zeros {
+            return;
+        }
+        let both = self.l[..m].iter_mut().chain(&mut self.r[..m]);
+        if self.has_signal {
+            both.for_each(|v| *v += 0.0);
+        } else {
+            both.for_each(|v| *v = 0.0);
+        }
+        self.has_signal = true;
+        self.zeros = false;
+    }
+
     /// The pre-device tap is only read locally. A post-device tap remains
     /// readable by later strips and by earlier strips in the next sub-block.
     fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
-        let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
         if alive && self.has_signal {
+            self.add_skipped_zeros(m);
+            let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
             // Before the pre-device tap, so that sidechain keys are finite too.
             remove_nonfinite(l);
             remove_nonfinite(r);
+            self.zeros = all_zero(l, r);
+            self.has_signal = !self.zeros;
         }
+        let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
         let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&mut self.slots);
         // Verify the output through the block that completes the quiet interval. A late
         // echo in that block starts a fresh interval. Any new activity wakes us immediately.
@@ -573,8 +608,9 @@ impl RtStrip {
                 r.fill(0.0);
             }
             run_slots(&mut self.slots, l, r, taps);
-            self.has_signal = true;
-            active = active || above_silence(l, r);
+            self.zeros = all_zero(l, r);
+            self.has_signal = !self.zeros;
+            active = active || (self.has_signal && above_silence(l, r));
         }
         taps[idx].post.append(l, r, run && self.has_signal);
         self.silent_samples = if active || !alive {
@@ -760,15 +796,43 @@ impl RtStrip {
     /// Fader + pan ramp towards `a`·gain, then peak meter and LUFS (engine.md 2.4, 2.7, 2.13).
     fn fader(&mut self, m: usize, a: f32) {
         let t = [self.fader_lin[0] * a, self.fader_lin[1] * a];
-        if !self.has_signal || (t[0] == 0.0 && t[1] == 0.0 && self.cur[0] == 0.0 && self.cur[1] == 0.0) {
+        let closed = t[0] == 0.0 && t[1] == 0.0 && self.cur[0] == 0.0 && self.cur[1] == 0.0;
+        if closed || !(self.has_signal || self.zeros) {
             self.cur = t;
             self.has_signal = false;
+            self.zeros = false;
             if let Some(v) = self.lufs.process_silence(m) {
                 self.meter.lufs.set(v);
             }
             return;
         }
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
+        if !self.has_signal {
+            // A pan hard to one side rounds the other gain just below 0. That makes -0.0, which
+            // is not "nothing" (see `all_zero`), so it takes the normal way out.
+            let negative = self.cur.iter().chain(&t).any(|g| g.is_sign_negative());
+            let decayed = self.lufs.decayed();
+            if negative || !decayed {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            if negative {
+                ramp_and_peak(l, self.cur[0], t[0]);
+                ramp_and_peak(r, self.cur[1], t[1]);
+                self.has_signal = true;
+                self.zeros = false;
+            }
+            self.cur = t;
+            let lufs = if decayed {
+                self.lufs.process_decayed(m)
+            } else {
+                self.lufs.process(l, r)
+            };
+            if let Some(v) = lufs {
+                self.meter.lufs.set(v);
+            }
+            return;
+        }
         let pl = ramp_and_peak(l, self.cur[0], t[0]);
         let pr = ramp_and_peak(r, self.cur[1], t[1]);
         self.cur = t;
@@ -796,9 +860,14 @@ impl RtStrip {
             let target = lin * a;
             let c0 = *cur;
             *cur = target;
-            if !has_sig || (target == 0.0 && c0 == 0.0) {
+            if target == 0.0 && c0 == 0.0 {
                 continue;
             }
+            if !has_sig {
+                ret.zeros |= self.zeros;
+                continue;
+            }
+            ret.add_skipped_zeros(m);
             let (sl, sr) = (&self.l[..m], &self.r[..m]);
             let (dl, dr) = (&mut ret.l[..m], &mut ret.r[..m]);
             if c0 == target {
@@ -834,8 +903,10 @@ impl RtStrip {
     #[inline]
     fn add_into(&self, dst: &mut RtStrip, m: usize) {
         if !self.has_signal {
+            dst.zeros |= self.zeros;
             return;
         }
+        dst.add_skipped_zeros(m);
         let (sl, sr) = (&self.l[..m], &self.r[..m]);
         let (dl, dr) = (&mut dst.l[..m], &mut dst.r[..m]);
         if !dst.has_signal {
@@ -1635,6 +1706,7 @@ impl Engine {
             if i >= fr || s.kind == Kind::Group {
                 s.has_signal = false;
             }
+            s.zeros = false;
         }
         let (tracks, rs) = strips.split_at_mut(fr);
         let Some((master, rets)) = rs.split_last_mut() else {
@@ -1669,7 +1741,7 @@ impl Engine {
             s.sends(rets, m, a, true);
             s.fader(m, a);
             s.sends(rets, m, a, false);
-            if s.has_signal {
+            if s.has_signal || s.zeros {
                 match s.out {
                     Out::Ext(_) => s.write_ext(outs, off, m),
                     Out::SendsOnly => {}
@@ -1686,7 +1758,7 @@ impl Engine {
             s.was_active = s.active;
             // Returns ignore solo.
             s.fader(m, if s.active { 1.0 } else { 0.0 });
-            if s.has_signal {
+            if s.has_signal || s.zeros {
                 match s.out {
                     Out::Ext(_) => s.write_ext(outs, off, m),
                     Out::Master | Out::SendsOnly => s.add_into(master, m),
@@ -3335,6 +3407,94 @@ mod tests {
         e.process(&[], &mut [], 64, &[[0x81, 60, 0]]);
         e.process(&[], &mut [], 1_440_000, &[]);
         assert!(parked(&e, 0));
+    }
+
+    #[test]
+    fn exact_zeros_are_not_mixed_whatever_their_source() {
+        let (g, silent) = (gain(1.0), gain(0.0));
+        let mut zero_input = track(2);
+        zero_input.parent = 1;
+        let mut device = track(3);
+        device.parent = 1;
+        device.slots = vec![Slot::Dev(g.clone())];
+        let mut muted_by_device = track(4);
+        muted_by_device.input = Input::Mono(2);
+        muted_by_device.slots = vec![Slot::Dev(silent)];
+        let mut strips = vec![cfg(1, Kind::Group), zero_input, device, muted_by_device];
+        strips.push(cfg(5, Kind::Return));
+        strips.push(master(6));
+        for s in &mut strips[..4] {
+            s.sends = vec![0.0];
+        }
+        let mut e = engine(copies(&strips), 64);
+        let mixed = |e: &Engine| e.b.strips.iter().map(|s| s.has_signal).collect::<Vec<_>>();
+        assert_eq!(run(&mut e, &[0.0, 0.0, 0.5], 2, 64, &[]), [[0.0; 64]; 2]);
+        assert_eq!(mixed(&e), [false; 6]);
+        assert_eq!(calls(&g), 1, "its devices still run");
+        // Parked, the devices rest too.
+        run(&mut e, &[0.0, 0.0, 0.5], 2, 1_440_000, &[]);
+        let before = calls(&g);
+        run(&mut e, &[0.0, 0.0, 0.5], 2, 64, &[]);
+        assert!(parked(&e, 2) && calls(&g) == before);
+        assert_eq!(mixed(&e), [false; 6]);
+        // A fader moved in the silence has arrived when the sound starts, mid-block.
+        strips[1].vol = DB_OFF;
+        strips[4].vol = DB_OFF;
+        assert!(e.sync(&strips));
+        run(&mut e, &[0.0, 0.0, 0.5], 2, 64, &[]);
+        let mut sound = vec![0.0; 64];
+        sound[63] = 0.25;
+        let out = run_bufs(&mut e, &[sound.clone(), sound.clone(), vec![0.5; 64]], 2, 64, &[]);
+        assert_eq!(out, [sound.clone(), sound]);
+        assert_eq!(mixed(&e), [true, false, true, false, false, true]);
+        assert!(!parked(&e, 2));
+    }
+
+    /// Keeps the bits of the first sample of its input.
+    struct Bits([std::sync::atomic::AtomicU32; 2]);
+    impl Processor for Bits {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, l: &mut [f32], r: &mut [f32]) {
+            self.0[0].store(l[0].to_bits(), Ordering::Relaxed);
+            self.0[1].store(r[0].to_bits(), Ordering::Relaxed);
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Leaving zeros out of a sum must not change even the sign of a zero that a device gets.
+    #[test]
+    fn devices_get_the_bits_of_a_full_sum() {
+        const NEG: u32 = 0x8000_0000;
+        // Inputs of two tracks in a group, pan of the second, what the group's device gets.
+        for (first, second, pan, expected) in [
+            (-0.0, None, 0.0, [NEG; 2]),
+            (-0.0, Some(-0.0), 0.0, [NEG; 2]),
+            (-0.0, Some(0.0), 0.0, [0; 2]),
+            (0.0, Some(-0.0), 0.0, [0; 2]),
+            // Hard right, the left gain is just below 0.
+            (-0.0, Some(0.0), 1.0, [NEG, 0]),
+            (0.0, Some(0.0), 1.0, [0; 2]),
+        ] {
+            let d = dev(Bits(Default::default()));
+            let mut group = cfg(1, Kind::Group);
+            group.slots = vec![Slot::Dev(d.clone())];
+            let (mut a, mut b) = (track(2), track(3));
+            a.input = Input::Mono(0);
+            b.input = if second.is_some() { Input::Mono(1) } else { Input::None };
+            b.pan = pan;
+            (a.parent, b.parent) = (1, 1);
+            let mut e = engine(vec![group, a, b, master(4)], 32);
+            steady(&mut e, &[first, second.unwrap_or(0.0)], 2);
+            let bits = &d.imp.as_any().downcast_ref::<Bits>().unwrap().0;
+            let got = [0, 1].map(|c| bits[c].load(Ordering::Relaxed));
+            assert_eq!(got, expected, "{first:?} + {second:?} at pan {pan}");
+        }
     }
 
     #[test]
