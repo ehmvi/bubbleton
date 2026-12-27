@@ -204,11 +204,13 @@ Shared state between threads:
       and the audio thread would pay for it.
     - Not covered: damage outside the process (the X server, the GPU driver, files) and
       plugins whose instances share data inside one process.
-    - Up to four plugins load at once (session, preset, undo, paste, racks): one less than there
-      are processors, but two at least. Plugins that may share licence or settings files take
-      turns: those in the same vendor folder, and all of yabridge's, which share a Wine prefix.
-      Vendors in one flat plugin folder can't be told apart. Without isolation, plugins load one
-      after another.
+    - Up to four plugins load at once (session, preset, undo, paste, racks), one less than there
+      are processors. One that takes longer than a second no longer counts, so a hung plugin does
+      not hold up the others. Without isolation, plugins load one after another.
+    - Plugins that may share licence or settings files take turns: those of one vendor, and all
+      Windows plugins behind yabridge, which share a Wine prefix. The vendor is the folder, the
+      CLAP id or the VST3 `moduleinfo.json`. A plugin without any of these takes turns with every
+      other native plugin, but not for longer than 3 s.
     - Library tests load plugins in the test process. `tests/isolation.rs` covers this module.
 18. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
     `Session::seen_version`. On startup with an existing session, the "What's new" window shows
