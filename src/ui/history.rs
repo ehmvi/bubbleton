@@ -4,6 +4,7 @@ use super::{App, Channel, app::sync_builtin_states, ops};
 use crate::device::{self, DeviceRef, Live};
 use crate::model::{self, Map, PluginDesc, Strip, Target};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEPTH: usize = 100;
@@ -132,6 +133,50 @@ impl Snapshot {
     }
 }
 
+impl History {
+    /// Gives every device of `chans` an identity of its own.
+    pub(super) fn identify(&mut self, chans: &mut [Channel]) {
+        let mut seen = HashSet::new();
+        let next = &mut self.next_id;
+        for ch in chans {
+            visit(&mut ch.s.plugins, &mut |d| {
+                if d.uid == 0 || !seen.insert(d.uid) {
+                    loop {
+                        *next = next.wrapping_add(1);
+                        if *next != 0 && seen.insert(*next) {
+                            d.uid = *next;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// These plugins of the current snapshot now run in another mixer: the snapshot keeps the
+    /// `state` (hex) they left it with, whatever is changed on them from here on.
+    pub(super) fn hand_over(&mut self, devs: &[(DeviceRef, String)]) {
+        let Some(Snapshot { entry, pool }) = &mut self.current else {
+            return;
+        };
+        let mut states = HashMap::new();
+        pool.retain(|&uid, dev| match devs.iter().find(|(d, _)| Arc::ptr_eq(d, dev)) {
+            Some((_, state)) => {
+                states.insert(uid, state);
+                false
+            }
+            None => true,
+        });
+        for s in &mut entry.strips {
+            visit(&mut s.plugins, &mut |d| {
+                if let Some(state) = states.get(&d.uid) {
+                    d.state.clone_from(state);
+                }
+            });
+        }
+    }
+}
+
 /// The states of removed plugins, for an entry that brings them back. On Linux a helper
 /// thread reads them, and the entry's stored states (those of the last save) stand in for
 /// any that never come. On macOS plugin calls run on the main thread, which is this one, so
@@ -181,21 +226,7 @@ impl History {
 
 impl App {
     pub(super) fn identify_devices(&mut self) {
-        let mut seen = HashSet::new();
-        let next = &mut self.core.history.next_id;
-        for ch in &mut self.chans {
-            visit(&mut ch.s.plugins, &mut |d| {
-                if d.uid == 0 || !seen.insert(d.uid) {
-                    loop {
-                        *next = next.wrapping_add(1);
-                        if *next != 0 && seen.insert(*next) {
-                            d.uid = *next;
-                            break;
-                        }
-                    }
-                }
-            });
-        }
+        self.core.history.identify(&mut self.chans);
     }
 
     pub(super) fn begin_edits(&mut self) {
@@ -429,7 +460,6 @@ impl Entry {
 mod tests {
     use super::*;
     use crate::model::Session;
-    use std::sync::Arc;
 
     #[test]
     fn drag_midi_and_history_limit() {

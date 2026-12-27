@@ -4,7 +4,7 @@
 //! Specs: `app-shell` (order, timing), `engine` section 2.12,
 //! `audio-devices` sections 2.4 and 2.9, `midi` sections 2.5 and 2.6,
 //! `ui-main` section 2.7 (presets), `strip-ops` section 2.10.
-use super::{App, Channel, DevLoc};
+use super::{App, Channel, DevLoc, spares};
 use crate::audio::{
     Backend,
     programs::{self, Dir, OWN_DEVICE},
@@ -14,7 +14,7 @@ use crate::engine::{Chain, Ports, RackSlot, Slot, StripCfg};
 use crate::midi;
 use crate::model::{self, Input, Map, Out, PluginDesc, Preset, Session, Strip, Target, Theme};
 use crate::persist;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -77,7 +77,7 @@ struct Part {
 }
 
 enum Loaded {
-    /// All devices of the strip at [`Part::index`], for a session or a preset.
+    /// All devices of the strip at [`Part::index`], for a session.
     Strip(Vec<Live>),
     /// The device of one slot ([`LoadWhy::Slots`]).
     Slot(Restored, Live),
@@ -126,6 +126,9 @@ pub struct State {
     /// Load requests not started yet, run one after the other.
     pending: VecDeque<LoadWhy>,
     loader: Option<Loader>,
+    /// Plugins of the mixer a preset has just replaced, for its load to put into their slots
+    /// (by the uid of the description there: the strips may move before the load starts).
+    spares: HashMap<u64, DeviceRef>,
     /// Counts the session and preset loads: a slot or insert load started before the
     /// latest one is for strips that are gone.
     epoch: u64,
@@ -443,7 +446,7 @@ pub(super) fn silent_for<'a>(c: &'a Channel, missing: &HashSet<String>) -> Optio
 fn strip_cfg(c: &Channel, audio: Option<&Backend>, missing: &HashSet<String>) -> StripCfg {
     let s = &c.s;
     let ports = |dev: &str, input: bool| {
-        audio.map_or(Ports::default(), |b| {
+        audio.map_or_else(no_ports, |b| {
             if dev == programs::LEGACY_DEVICE {
                 Ports::default()
             } else if dev == OWN_DEVICE {
@@ -482,6 +485,14 @@ fn strip_cfg(c: &Channel, audio: Option<&Backend>, missing: &HashSet<String>) ->
         ready: awaited(c, missing).is_none(),
         meter: c.meter.clone(),
     }
+}
+
+/// The ports of every device while there is no audio.
+fn no_ports() -> Ports {
+    #[cfg(test)]
+    return tests::PORTS.get();
+    #[cfg(not(test))]
+    Ports::default()
 }
 
 /// Distinct extra devices the strips name: `(name, true)` for audio tracks with an input
@@ -883,6 +894,12 @@ impl App {
     /// Rebuilds the engine from `chans` now (also prunes MIDI maps of strips that are gone
     /// and reconciles the extra audio devices).
     pub fn rebuild_engine(&mut self) {
+        self.install_mixer(None);
+    }
+
+    /// [`Self::rebuild_engine`]. `other` for a mixer whose strips are not those the engine has:
+    /// the pairs of strips (new id, old id) that go on all the same.
+    fn install_mixer(&mut self, other: Option<&[(u32, u32)]>) {
         self.sync_sidechains();
         self.need_rebuild = false;
         self.need_sync = false;
@@ -895,7 +912,10 @@ impl App {
         self.reconcile_extra();
         let cfgs = self.build_cfgs();
         let (sr, block) = self.rate_block();
-        self.engine.rebuild(cfgs, sr, block);
+        match other {
+            Some(whole) => self.engine.replace(cfgs, whole, sr, block),
+            None => self.engine.rebuild(cfgs, sr, block),
+        }
         self.core.retired.clear();
     }
 
@@ -1292,17 +1312,18 @@ impl App {
         self.checkpoint();
         // The entry the load records brings back other strips: they start fresh on Undo too.
         self.core.history.fresh_next = true;
+        let mut strips = p.strips;
+        model::repair(&mut strips);
+        let mut new: Vec<Channel> = strips.into_iter().map(Channel::new).collect();
+        self.core.history.identify(&mut new);
+        // Before the editors close: a plugin that is busy with that answers late.
+        let kept = spares::keep(&self.chans, &mut new);
+        self.core.history.hand_over(&kept.devices);
         for c in &self.chans {
             device::close_editors(&c.live);
         }
-        let mut strips = p.strips;
-        model::repair(&mut strips);
-        self.chans = strips.into_iter().map(Channel::new).collect();
-        // The preset's strips are new strips, even those with the id of a strip they replace:
-        // the engine is emptied first, so that installing them carries none of the old strips'
-        // ramps, held notes or loudness over (`Engine::install` keeps those by id and kind).
-        let (sr, block) = self.rate_block();
-        self.engine.rebuild(Vec::new(), sr, block);
+        self.chans = new;
+        self.core.spares = kept.single;
         self.sess.maps = p.maps;
         self.sel = vec![0];
         self.cur = 0;
@@ -1316,8 +1337,26 @@ impl App {
         // the preset reuses.
         self.dialog_ui.save_rack = None;
         self.sess.preset = name.to_string();
-        self.touch_structure();
         self.request_load(LoadWhy::Preset(name.to_string()));
+        self.empty_slots();
+        self.touch_structure();
+        // At once, and in one step: what goes on in the new mixer has no gap. The preset's
+        // strips are new strips even with the id of a strip they replace: only those that go on
+        // whole take over the levels to ramp from, and none held notes or loudness.
+        self.install_mixer(Some(&kept.whole));
+        // Not in the next frame: strips are silent until this load is done.
+        self.poll_loader();
+    }
+
+    /// Gives every strip whose devices were never loaded a live list with empty slots.
+    fn empty_slots(&mut self) {
+        for c in self.chans.iter_mut().filter(|c| c.live.len() != c.s.plugins.len()) {
+            let empty = |p: &PluginDesc| match &p.chains {
+                Some(chains) => Live::Rack(chains.iter().map(|c| vec![None; c.plugins.len()]).collect()),
+                None => Live::Unloaded,
+            };
+            c.live = c.s.plugins.iter().map(empty).collect();
+        }
     }
 
     /// The empty slots that should hold a device, are not known to be missing and whose
@@ -1438,7 +1477,9 @@ impl App {
                 match (res, l.why) {
                     (Ok(devices), LoadWhy::Insert(insert)) => self.install_inserted(insert, devices, l.rate),
                     // Each slot's or inserted device's load is caught on its own; nothing to mark.
-                    (_, why @ (LoadWhy::Slots(_) | LoadWhy::Insert(_))) => self.finish_load(failed, why),
+                    (_, why @ (LoadWhy::Slots(_) | LoadWhy::Preset(_) | LoadWhy::Insert(_))) => {
+                        self.finish_load(failed, why)
+                    }
                     (Ok(_), why) if l.shape == self.shape() && l.strips == l.shape.len() => {
                         self.finish_load(failed, why);
                     }
@@ -1466,15 +1507,20 @@ impl App {
         let shape = self.shape();
         let (send, parts) = crossbeam_channel::unbounded();
         let work: Box<dyn FnOnce() -> Vec<(PluginDesc, super::ops::Inserted)> + Send> = match &why {
-            LoadWhy::Slots(_) => {
+            LoadWhy::Slots(_) | LoadWhy::Preset(_) => {
+                self.empty_slots();
                 let jobs = self.restore_jobs(|_| true);
+                let mut spares = std::mem::take(&mut self.core.spares);
                 if jobs.is_empty() {
                     self.finish_load(Vec::new(), why);
                     return;
                 }
+                // Those that ran in the mixer before only have to be prepared again.
+                let (kept, new): (Vec<_>, Vec<_>) = (0..jobs.len())
+                    .map(|i| (i, spares.remove(&jobs[i].desc.uid)))
+                    .partition(|(_, dev)| dev.is_some());
                 Box::new(move || {
-                    let descs: Vec<&PluginDesc> = jobs.iter().map(|job| &job.desc).collect();
-                    crate::plugin::pool::load_each(&descs, rate.0, rate.1, &|index, loaded| {
+                    let done = |index: usize, loaded: Result<DeviceRef, String>| {
                         let job = jobs[index].clone();
                         let e = loaded.as_ref().err();
                         let _ = send.send(Part {
@@ -1484,6 +1530,30 @@ impl App {
                             missing: e.map(|_| job.desc.path.clone()).into_iter().collect(),
                             loaded: Loaded::Slot(job, loaded.map_or_else(Live::Missing, Live::Dev)),
                         });
+                        // Not only in the next frame, up to 50 ms away: its strip may be silent.
+                        crate::shell::wake();
+                    };
+                    let load = |jobs_of: &[usize]| {
+                        let descs: Vec<&PluginDesc> = jobs_of.iter().map(|&i| &jobs[i].desc).collect();
+                        let done = |k: usize, loaded| done(jobs_of[k], loaded);
+                        crate::plugin::pool::load_each(&descs, rate.0, rate.1, &done);
+                    };
+                    let new: Vec<usize> = new.into_iter().map(|(i, _)| i).collect();
+                    std::thread::scope(|s| {
+                        let renew = || {
+                            for (i, dev) in kept {
+                                match dev.and_then(|d| spares::renew(&d, rate)) {
+                                    Some(dev) => done(i, Ok(dev)),
+                                    None => load(&[i]),
+                                }
+                            }
+                        };
+                        if new.is_empty() {
+                            renew();
+                        } else {
+                            s.spawn(renew);
+                            load(&new);
+                        }
                     });
                     Vec::new()
                 })
@@ -1502,7 +1572,7 @@ impl App {
                     inserted
                 })
             }
-            LoadWhy::Start | LoadWhy::Preset(_) => {
+            LoadWhy::Start => {
                 // Devices already live (a load started again after the strips changed) are
                 // loaded from their current state, not from the one they were first loaded with.
                 self.sync_plugin_states();
@@ -3063,8 +3133,8 @@ mod tests {
         });
         assert_eq!(play(&app), (0.0, 0.0), "the raw input was let through");
         drop(quick);
-        tick_until(&mut app, |a| a.chans[0].live.len() == 2);
-        assert!(app.loading && app.chans[1].live.is_empty());
+        tick_until(&mut app, |a| a.chans[0].live.iter().all(|l| matches!(l, Live::Dev(_))));
+        assert!(app.loading && matches!(app.chans[1].live[..], [Live::Unloaded]));
         let one = play(&app).1;
         assert!((0.3..0.6).contains(&one), "one strip alone: {one}");
         drop(late);
@@ -3241,8 +3311,8 @@ mod tests {
         assert!(play(&app).1 > 0.3);
     }
 
-    /// Quitting in the middle of a load: the strips that are there save the state of their
-    /// devices, the others the one from the file.
+    /// Quitting in the middle of a load: the devices that are there save their
+    /// state, the others the one from the file.
     // On macOS all strips come in together, when the whole load ends (AT_END).
     #[cfg(target_os = "linux")]
     #[test]
@@ -3255,15 +3325,16 @@ mod tests {
         waits.state = "0d0e0f".into();
         let hold = slow::hold("half");
         app.apply_preset("P", two_tracks([vec![limiter.clone()], vec![limiter, waits]]));
-        tick_until(&mut app, |a| a.chans[0].live.len() == 1);
-        assert!(app.loading && app.chans[1].live.is_empty());
+        tick_until(&mut app, |a| matches!(a.chans[0].live[0], Live::Dev(_)));
+        assert!(app.loading && matches!(app.chans[1].live[1], Live::Unloaded));
         let Live::Dev(d) = &app.chans[0].live[0] else { panic!() };
         let current = model::hex_encode(&d.imp.state());
         app.shutdown();
         drop(hold);
         let (s, _) = persist::load_session_from(&dir.join("session.json"));
         assert_eq!(s.strips[0].plugins[0].state, current);
-        assert_eq!(s.strips[1].plugins[0].state, "0a0b0c");
+        // Loaded or not by now.
+        assert!([&current, "0a0b0c"].contains(&s.strips[1].plugins[0].state.as_str()));
         assert_eq!(s.strips[1].plugins[1].state, "0d0e0f");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3321,6 +3392,8 @@ mod tests {
         let mut strips: Vec<Strip> = app.chans.iter().map(|c| c.s.clone()).collect();
         strips[0].vol = model::DB_OFF;
         strips[0].name = "Quiet".into();
+        // Another input, or it would play on.
+        strips[0].input = Input::Mono(0);
         app.apply_preset(
             "P",
             Preset {
@@ -3498,5 +3571,472 @@ mod tests {
             assert!(app.missing_plugins.contains(&slow::path(names[1])));
             assert!(app.status.contains(names[1]), "{}", app.status);
         }
+    }
+
+    thread_local! {
+        /// What [`no_ports`] gives: a test has no backend.
+        pub(super) static PORTS: std::cell::Cell<Ports> = const { std::cell::Cell::new(Ports { off: 0, n: 0 }) };
+    }
+
+    fn echo(key: &str, state: u8) -> PluginDesc {
+        let mut p = PluginDesc::builtin(&crate::device::slow::path(&format!("echo-{key}")), key);
+        p.state = model::hex_encode(&[state]);
+        p
+    }
+
+    fn track(id: u32, plugins: Vec<PluginDesc>) -> Strip {
+        let mut s = Strip::new(model::Kind::Track, &format!("T{id}"), 0, 0);
+        s.id = id;
+        s.input = Input::Stereo(0);
+        s.plugins = plugins;
+        s
+    }
+
+    fn preset(mut strips: Vec<Strip>) -> Preset {
+        if strips.last().is_none_or(|s| s.kind != model::Kind::Master) {
+            let mut master = Strip::new(model::Kind::Master, "Main", 0, 0);
+            master.id = 99;
+            strips.push(master);
+        }
+        Preset {
+            strips,
+            maps: Vec::new(),
+        }
+    }
+
+    fn switch(app: &mut App, p: Preset) {
+        app.core.ticks = 2;
+        app.apply_preset("P", p);
+        tick_until(app, |a| !a.loading);
+    }
+
+    /// Every live device of the mixer with its description, in strip and list order.
+    fn devices(app: &mut App) -> Vec<(PluginDesc, DeviceRef)> {
+        let mut v = Vec::new();
+        for c in &mut app.chans {
+            assert_eq!(c.live.len(), c.s.plugins.len());
+            v.extend(
+                device::pairs(&mut c.s.plugins, &c.live)
+                    .into_iter()
+                    .map(|(p, d)| (p.clone(), d.clone())),
+            );
+        }
+        v
+    }
+
+    fn kept(before: &[(PluginDesc, DeviceRef)], after: &[(PluginDesc, DeviceRef)]) -> Vec<bool> {
+        let same = |d: &DeviceRef| before.iter().any(|(_, b)| std::sync::Arc::ptr_eq(b, d));
+        after.iter().map(|(_, d)| same(d)).collect()
+    }
+
+    fn as_echo(d: &DeviceRef) -> &crate::device::echo::Echo {
+        d.imp.as_any().downcast_ref().unwrap()
+    }
+
+    /// A plugin goes on in the preset only with the same state, on a strip that plays the same.
+    #[test]
+    fn a_preset_goes_on_with_equal_plugins_only() {
+        let mut app = default_app();
+        let first = vec![echo("a", 50), echo("a", 50), echo("a", 60), echo("b", 50)];
+        switch(&mut app, preset(vec![track(1, first)]));
+        let before = devices(&mut app);
+        // Another id and place, one copy more, another state, a rack around it.
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![echo("b", 50)];
+        let next = vec![
+            echo("a", 60),
+            echo("a", 50),
+            echo("a", 50),
+            echo("a", 50),
+            echo("b", 51),
+            rack,
+        ];
+        switch(&mut app, preset(vec![track(7, next)]));
+        let after = devices(&mut app);
+        assert_eq!(kept(&before, &after), [true, true, true, false, false, true]);
+        for (i, (p, d)) in after.iter().enumerate() {
+            assert_eq!(model::hex_encode(&d.imp.state()), p.state);
+            assert!(
+                !after[..i].iter().any(|(_, o)| std::sync::Arc::ptr_eq(o, d)),
+                "one device twice"
+            );
+        }
+
+        // The settings it runs with count, not those it was loaded with.
+        after[0].1.imp.set_state(&[70]);
+        switch(&mut app, preset(vec![track(1, vec![echo("a", 60), echo("a", 70)])]));
+        let last = devices(&mut app);
+        assert_eq!(kept(&after, &last), [false, true]);
+
+        // What it may still sound of does not move to a strip that plays something else.
+        let same = vec![echo("a", 60), echo("a", 70)];
+        let change: [fn(&mut Strip); 5] = [
+            |s| s.input = Input::Mono(0),
+            |s| s.in_dev = "Other".into(),
+            |s| s.midi = Some(0),
+            |s| s.kind = model::Kind::Return,
+            |s| s.active = false,
+        ];
+        for (i, change) in change.into_iter().enumerate() {
+            let before = devices(&mut app);
+            let mut s = track(1, same.clone());
+            change(&mut s);
+            switch(&mut app, preset(vec![s]));
+            assert!(!kept(&before, &devices(&mut app)).contains(&true), "change {i}");
+            switch(&mut app, preset(vec![track(1, same.clone())]));
+        }
+        // A MIDI track's plugins may hold notes: they are always new.
+        let mut midi = track(1, same);
+        midi.midi = Some(0);
+        switch(&mut app, preset(vec![midi.clone()]));
+        let before = devices(&mut app);
+        switch(&mut app, preset(vec![midi]));
+        assert_eq!(kept(&before, &devices(&mut app)), [false, false]);
+    }
+
+    /// What must be the same for a strip to play on, and what still goes on if it is not.
+    #[test]
+    fn a_strip_is_whole_only_if_nothing_of_its_sound_changed() {
+        let mut app = default_app();
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![echo("r", 50)];
+        let plugins = vec![echo("a", 50), echo("b", 50), rack, echo("c", 50)];
+        let mut other = track(2, vec![echo("a", 50)]);
+        other.input = Input::Mono(1);
+        switch(&mut app, preset(vec![track(1, plugins), other]));
+        let saved: Vec<Strip> = app.chans.iter().map(|c| c.s.clone()).collect();
+        let keep = |edit: &dyn Fn(&mut Vec<Strip>)| {
+            let mut strips = saved.clone();
+            edit(&mut strips);
+            let mut new: Vec<Channel> = strips.into_iter().map(Channel::new).collect();
+            super::super::history::History::default().identify(&mut new);
+            let kept = spares::keep(&app.chans, &mut new);
+            (kept.whole, kept.single.len())
+        };
+        assert_eq!(keep(&|_| ()), (vec![(1, 1), (2, 2), (99, 99)], 0));
+        fn chain(s: &mut [Strip]) -> &mut model::ChainDesc {
+            &mut s[0].plugins[2].chains.as_mut().unwrap()[0]
+        }
+        // Levels, names and colours are not part of it.
+        let looks = |s: &mut Vec<Strip>| {
+            (s[0].name, s[0].color, s[0].vol) = ("N".into(), 5, -9.0);
+            (chain(s).vol, chain(s).pan) = (-3.0, 0.5);
+        };
+        assert_eq!(keep(&looks), (vec![(1, 1), (2, 2), (99, 99)], 0));
+        // It follows its source, not its id.
+        let crossed = |s: &mut Vec<Strip>| {
+            (s[0].id, s[1].id) = (2, 1);
+            s.swap(0, 1);
+        };
+        assert_eq!(keep(&crossed), (vec![(1, 2), (2, 1), (99, 99)], 0));
+        type Edit<'a> = (&'a dyn Fn(&mut Vec<Strip>), usize);
+        let edits: [Edit; 9] = [
+            (&|s| s[0].plugins[1].state = "33".into(), 3),
+            (&|s| s[0].plugins[1].enabled = false, 3),
+            (&|s| s[0].plugins[1].sidechain = Some(2), 4),
+            (&|s| s[0].plugins.swap(0, 1), 4),
+            (&|s| s[0].plugins[0].name = "Other".into(), 3),
+            (&|s| drop(s[0].plugins.pop()), 3),
+            (&|s| chain(s).active = false, 3),
+            (&|s| chain(s).plugins[0].state = "33".into(), 3),
+            // The input of nobody: nothing goes on.
+            (&|s| s[0].input = Input::Mono(0), 0),
+        ];
+        for (i, (edit, single)) in edits.into_iter().enumerate() {
+            assert_eq!(keep(edit), (vec![(2, 2), (99, 99)], single), "edit {i}");
+        }
+        // Inputs exchanged: each track has a plugin for the other.
+        let exchanged = |s: &mut Vec<Strip>| (s[0].input, s[1].input) = (s[1].input, s[0].input);
+        assert_eq!(keep(&exchanged), (vec![(99, 99)], 2));
+        let one_b = |s: &mut Vec<Strip>| {
+            exchanged(s);
+            (s[0].plugins, s[1].plugins) = (vec![echo("b", 50)], vec![echo("b", 50), echo("x", 50)]);
+            // Only the second track may have it, and it does without.
+            s[1].plugins[0].enabled = false;
+        };
+        assert_eq!(keep(&one_b), (vec![(99, 99)], 0));
+        // The input of the other track, which has one plugin of these.
+        let both = |s: &mut Vec<Strip>| {
+            s[0].input = Input::Mono(1);
+            s.remove(1);
+        };
+        assert_eq!(keep(&both), (vec![(99, 99)], 1));
+    }
+
+    /// A plugin that goes on in a strip that is not whole sounds of nothing from before.
+    #[test]
+    fn a_plugin_that_changes_its_place_starts_clean() {
+        PORTS.set(Ports { off: 0, n: 2 });
+        let mut app = default_app();
+        switch(&mut app, preset(vec![track(1, vec![echo("a", 50)])]));
+        listen(&app, 0, 60);
+        let before = devices(&mut app);
+        let sounds = |d: &DeviceRef| as_echo(d).past.lock().iter().any(|x| *x != 0.0);
+        assert!(sounds(&before[0].1));
+        switch(&mut app, preset(vec![track(1, vec![echo("a", 50), echo("b", 50)])]));
+        let after = devices(&mut app);
+        assert_eq!(kept(&before, &after), [true, false]);
+        assert!(!sounds(&after[0].1));
+    }
+
+    /// A plugin in trouble never goes on, and one that hangs holds up nothing but its own wait.
+    #[test]
+    fn a_preset_loads_plugins_in_trouble_again() {
+        let mut app = default_app();
+        let strips = || preset(vec![track(1, ["a", "b", "c", "d"].map(|k| echo(k, 50)).into())]);
+        switch(&mut app, strips());
+        let before = devices(&mut app);
+        as_echo(&before[0].1).hangs.store(true, Ordering::Relaxed);
+        as_echo(&before[1].1).crashed.store(true, Ordering::Relaxed);
+        before[2].1.invalid.blocks.store(1, Ordering::Relaxed);
+        switch(&mut app, strips());
+        assert!(
+            as_echo(&before[0].1).hangs.load(Ordering::Relaxed),
+            "waited for the hung one"
+        );
+        assert_eq!(kept(&before, &devices(&mut app)), [false, false, false, true]);
+    }
+
+    /// The output of the next `blocks` blocks of the engine as the app left it.
+    fn listen(app: &App, from: usize, blocks: usize) -> Vec<f32> {
+        let mut engine = app.engine.engine.lock();
+        let mut all = Vec::new();
+        for k in from..from + blocks {
+            let wave = |f: f32| -> Vec<f32> { (0..64).map(|i| ((k * 64 + i) as f32 * f).sin() * 0.3).collect() };
+            let (a, b) = (wave(0.05), wave(0.11));
+            let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+            engine.process(&[&a, &b], &mut [&mut l, &mut r], 64, &[]);
+            all.extend(l);
+            all.extend(r);
+        }
+        all
+    }
+
+    /// A strip whose plugins all go on plays on without a gap, whatever the other strips wait
+    /// for. One that keeps only some of them is silent until it has the others too.
+    #[test]
+    fn a_preset_strip_with_all_its_plugins_plays_on() {
+        PORTS.set(Ports { off: 0, n: 2 });
+        let chain = || vec![echo("on", 50), PluginDesc::builtin(model::BUILTIN_LIMITER, "Limiter")];
+        let mut app = default_app();
+        switch(
+            &mut app,
+            preset(vec![track(1, chain()), track(2, vec![echo("part", 50)])]),
+        );
+        let saved: Vec<Strip> = {
+            app.sync_plugin_states();
+            app.chans.iter().map(|c| c.s.clone()).collect()
+        };
+        listen(&app, 0, 60);
+        // What it sounds like without a switch, with the second track off.
+        let mut twin = default_app();
+        let mut alone = saved.clone();
+        alone[1].active = false;
+        switch(&mut twin, preset(alone));
+        listen(&twin, 0, 60);
+
+        let hold = crate::device::slow::hold("echo-new");
+        let mut next = saved;
+        next[0].name = "Other name".into();
+        next[1].plugins.push(echo("new", 50));
+        app.apply_preset("P", preset(next));
+        assert!(app.loading);
+        assert_eq!(listen(&app, 60, 5), listen(&twin, 60, 5), "the first track has a gap");
+        for k in 0..5 {
+            app.tick();
+            assert_eq!(listen(&app, 65 + k, 1), listen(&twin, 65 + k, 1), "the second is heard");
+        }
+        assert!(app.loading);
+        drop(hold);
+        tick_until(&mut app, |a| !a.loading);
+        assert_ne!(listen(&app, 70, 20), listen(&twin, 70, 20));
+    }
+
+    /// Undo after a switch brings back the settings the old preset had, also of a plugin that
+    /// went on and was changed since; and a switch while another one loads ends as asked.
+    #[test]
+    fn undo_and_a_second_switch_around_kept_plugins() {
+        let mut app = default_app();
+        app.begin_edits();
+        switch(&mut app, preset(vec![track(1, vec![echo("u", 50)])]));
+        let first = devices(&mut app);
+        switch(&mut app, preset(vec![track(1, vec![echo("u", 50), echo("v", 50)])]));
+        let second = devices(&mut app);
+        assert_eq!(kept(&first, &second), [true, false]);
+        second[0].1.imp.set_state(&[80]);
+        app.undo_redo(false);
+        tick_until(&mut app, |a| !a.loading);
+        let undone = devices(&mut app);
+        assert_eq!(undone.len(), 1);
+        assert_eq!(undone[0].1.imp.state(), [50]);
+        app.undo_redo(true);
+        tick_until(&mut app, |a| !a.loading);
+        let states: Vec<_> = devices(&mut app).iter().map(|(_, d)| d.imp.state()).collect();
+        assert_eq!(states, [[80], [50]]);
+
+        let hold = crate::device::slow::hold("echo-w");
+        app.apply_preset("Q", preset(vec![track(1, vec![echo("v", 50), echo("w", 50)])]));
+        app.tick();
+        assert!(app.loading);
+        app.apply_preset("R", preset(vec![track(1, vec![echo("v", 50), echo("u", 80)])]));
+        drop(hold);
+        tick_until(&mut app, |a| !a.loading);
+        assert_eq!(app.sess.preset, "R");
+        let states: Vec<_> = devices(&mut app)
+            .iter()
+            .map(|(p, d)| (p.name.clone(), d.imp.state()))
+            .collect();
+        assert_eq!(states, [("v".to_string(), vec![50]), ("u".to_string(), vec![80])]);
+        app.undo_redo(false);
+        tick_until(&mut app, |a| !a.loading);
+        let states: Vec<_> = devices(&mut app).iter().map(|(_, d)| d.imp.state()).collect();
+        assert_eq!(states, [[80], [50]]);
+    }
+
+    /// A plugin that goes on finds its slot even if strips move while an earlier load still runs.
+    #[test]
+    fn a_kept_plugin_finds_its_slot_after_a_move() {
+        let mut app = default_app();
+        switch(&mut app, preset(vec![track(1, vec![echo("m", 50)])]));
+        let before = devices(&mut app);
+        let hold = crate::device::slow::hold("echo-hold");
+        app.apply_preset("P", preset(vec![track(1, vec![]), track(2, vec![echo("hold", 50)])]));
+        app.chans[0].s.plugins = vec![before[0].0.clone()];
+        app.chans[0].live = vec![Live::Dev(before[0].1.clone())];
+        let next = vec![
+            track(1, vec![echo("m", 50), echo("x", 50)]),
+            track(2, vec![echo("n", 50)]),
+        ];
+        app.apply_preset("Q", preset(next));
+        app.chans.swap(0, 1);
+        drop(hold);
+        tick_until(&mut app, |a| !a.loading);
+        let after = devices(&mut app);
+        assert!(after.iter().all(|(p, d)| p.path == d.path));
+        assert_eq!(kept(&before, &after), [false, true, false]);
+    }
+
+    /// Random mixers one after the other: each is the same, to the sample, as when all its
+    /// devices are loaded again.
+    #[test]
+    fn random_presets_are_the_same_as_after_a_full_load() {
+        let mut rng = 1u32;
+        let mut pick = move |n: u32| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) % n
+        };
+        let mut random = || {
+            let returns = pick(3) as usize;
+            let mut strips = Vec::new();
+            let device = |pick: &mut dyn FnMut(u32) -> u32| {
+                let mut p = if pick(4) == 0 {
+                    PluginDesc::builtin(model::BUILTIN_LIMITER, "Limiter")
+                } else {
+                    echo(["a", "b"][pick(2) as usize], [30, 40][pick(2) as usize])
+                };
+                p.enabled = pick(5) != 0;
+                p.sidechain = (pick(5) == 0).then(|| pick(4));
+                p
+            };
+            let tracks = 1 + pick(4) as usize;
+            for i in 0..tracks + returns + 1 {
+                let kind = match i {
+                    0 if tracks > 1 && pick(2) == 0 => model::Kind::Group,
+                    _ if i < tracks => model::Kind::Track,
+                    _ if i < tracks + returns => model::Kind::Return,
+                    _ => model::Kind::Master,
+                };
+                let mut s = Strip::new(kind, &format!("S{i}"), i, returns);
+                s.id = 1 + i as u32;
+                s.input = [Input::Stereo(0), Input::Stereo(0), Input::Mono(1), Input::None][pick(4) as usize];
+                s.vol = -(pick(12) as f32);
+                s.pan = pick(3) as f32 / 2.0 - 0.5;
+                s.active = kind == model::Kind::Master || pick(6) != 0;
+                s.solo = pick(8) == 0;
+                s.pre = pick(2) == 0;
+                s.sends.iter_mut().for_each(|v| *v = -(pick(70) as f32));
+                if i > 0
+                    && kind == model::Kind::Track
+                    && strips.first().is_some_and(|g: &Strip| g.kind == model::Kind::Group)
+                {
+                    s.parent = pick(2);
+                }
+                s.plugins = (0..pick(4)).map(|_| device(&mut pick)).collect();
+                if pick(3) == 0 {
+                    let mut rack = PluginDesc::rack();
+                    let chains = rack.chains.as_mut().unwrap();
+                    chains[0].plugins = (0..pick(3)).map(|_| device(&mut pick)).collect();
+                    chains.push(chains[0].clone());
+                    chains[1].active = pick(3) != 0;
+                    chains[1].vol = -(pick(9) as f32);
+                    rack.enabled = pick(4) != 0;
+                    s.plugins.push(rack);
+                }
+                strips.push(s);
+            }
+            let maps = vec![Map {
+                msg: [0xB0, 1],
+                target: Target::Vol(1 + pick(6)),
+                min: 0.0,
+                max: 1.0,
+            }];
+            Preset { strips, maps }
+        };
+        PORTS.set(Ports { off: 0, n: 2 });
+        // The mixer from its start, as if nothing had played in it before.
+        let sound = |app: &mut App, blocks: usize| {
+            for (_, d) in devices(app) {
+                d.imp.prepare(48000.0, 64);
+            }
+            app.engine.replace(app.build_cfgs(), &[], 48000.0, 64);
+            listen(app, 0, blocks)
+        };
+        let shape = |app: &mut App| {
+            app.sync_plugin_states();
+            let live = |l: &Live| match l {
+                Live::Dev(d) => format!("{}{}", d.name, d.is_on()),
+                Live::Rack(c) => format!(
+                    "{:?}",
+                    c.iter()
+                        .map(|c| c.iter().map(Option::is_some).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                ),
+                Live::Unloaded => "off".into(),
+                Live::Missing(e) => e.clone(),
+            };
+            let live: Vec<Vec<String>> = app.chans.iter().map(|c| c.live.iter().map(live).collect()).collect();
+            let mut session = app.sess.clone();
+            session.strips = app.chans.iter().map(|c| c.s.clone()).collect();
+            (serde_json::to_value(session).unwrap(), live)
+        };
+        let mut app = default_app();
+        let mut went_on = 0;
+        for round in 0..200 {
+            let p = random();
+            let before = devices_or_none(&mut app);
+            switch(&mut app, p.clone());
+            went_on += kept(&before, &devices(&mut app)).iter().filter(|k| **k).count();
+            let mut full = default_app();
+            switch(&mut full, p.clone());
+            assert_eq!(shape(&mut app), shape(&mut full), "round {round}");
+            assert_eq!(app.status, full.status);
+            let (a, b) = (sound(&mut app, 20), sound(&mut full, 20));
+            assert!(a == b, "round {round} sounds different");
+            // The same preset once more, while it plays: nobody can hear that.
+            let again = Preset {
+                strips: app.chans.iter().map(|c| c.s.clone()).collect(),
+                maps: p.maps,
+            };
+            app.apply_preset("P", again);
+            assert!(!app.loading, "round {round}");
+            assert!(listen(&app, 20, 20) == listen(&full, 20, 20), "round {round} has a gap");
+        }
+        assert!(went_on > 60, "only {went_on} plugins went on");
+    }
+
+    /// [`devices`], none for the default session, whose lists are not loaded.
+    fn devices_or_none(app: &mut App) -> Vec<(PluginDesc, DeviceRef)> {
+        let loaded = app.chans.iter().all(|c| c.live.len() == c.s.plugins.len());
+        if loaded { devices(app) } else { Vec::new() }
     }
 }

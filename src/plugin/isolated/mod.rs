@@ -482,6 +482,13 @@ impl Shared {
         answer.ok()
     }
 
+    /// `None` when the plugin cannot answer.
+    fn read_state(&self) -> Option<Vec<u8>> {
+        let bytes = self.call(op::STATE, &[])?;
+        self.want.lock().desc.state = crate::model::hex_encode(&bytes);
+        Some(bytes)
+    }
+
     fn set_mute(&self, mute: bool) {
         if self.mute.swap(mute, Relaxed) != mute {
             CHANGED.store(true, Release);
@@ -601,11 +608,16 @@ impl Processor for Isolated {
 
     /// The last known state when the plugin cannot answer.
     fn state(&self) -> Vec<u8> {
-        if let Some(bytes) = self.0.call(op::STATE, &[]) {
-            self.0.want.lock().desc.state = crate::model::hex_encode(&bytes);
+        if let Some(bytes) = self.0.read_state() {
             return bytes;
         }
         crate::model::hex_decode(&self.0.want.lock().desc.state)
+    }
+
+    fn fresh_state(&self) -> Option<Vec<u8>> {
+        // A plugin that crashed has used up its restart, which a newly loaded one still has.
+        let crashed = self.0.restarts.load(Acquire) == 0;
+        if crashed { None } else { self.0.read_state() }
     }
 
     fn set_state(&self, bytes: &[u8]) {
