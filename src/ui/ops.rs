@@ -1174,11 +1174,7 @@ fn list_active(ch: &Channel, chain: Option<(usize, usize)>) -> bool {
 /// Duplicate does for strips.
 fn duplicate_block(app: &mut App, loc: DevLoc) {
     let Some(b) = app.block_at(loc) else { return };
-    if let Some(ch) = app.chans.get_mut(loc.strip)
-        && live_aligned(ch)
-    {
-        device::sync_states(&mut ch.s.plugins, &ch.live);
-    }
+    app.sync_states_of(loc.strip, b.roots());
     let Some(copies) = b.devices(app).map(<[PluginDesc]>::to_vec) else {
         return;
     };
