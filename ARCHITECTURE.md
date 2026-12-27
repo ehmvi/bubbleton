@@ -176,8 +176,8 @@ Shared state between threads:
       after 5 s every 100 ms, and opens a client once a second even without one: JACK2 has no
       such socket, and PipeWire's configuration can name another. Audio starts as soon as the
       main devices that ran before are back, and otherwise with any output at the next full
-      second. A main device that follows within 30 s, complete, starts audio once more, so a
-      late USB or Bluetooth device is not lost. Starts after a wait are a second apart;
+      second. A main device that comes after that is used from the next start of audio on.
+      Starts after a wait are a second apart;
     - on Linux another program may change the buffer size while audio runs, without a restart.
       Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
       The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that

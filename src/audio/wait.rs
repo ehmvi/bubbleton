@@ -3,8 +3,9 @@
 //!
 //! Opening a JACK client costs a thread and a configuration read, so while PipeWire's socket does
 //! not answer a client is tried once a second only. An answering server is asked for its devices,
-//! and audio starts at once when those that ran before are back. It does not wait for them
-//! longer than a second: the mixer starts again when one of them follows ([`Mains::back`]).
+//! and audio starts at once when those that ran before are back, with all their channels. While
+//! something is missing, or unknown, audio starts with whatever is there at the next full second,
+//! the only moment the program looked at before this thread existed.
 use super::Dev;
 use super::jack::{audio_ports, dev_list, open_query, request_rate_fn};
 use crate::model::AudioCfg;
@@ -25,8 +26,6 @@ const FRESH: Duration = Duration::from_secs(5);
 /// not keep the UI thread starting audio.
 const BACKOFF: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(1);
-/// How long the list of devices must stay the same when none is known to be missing.
-const QUIET: Duration = Duration::from_millis(200);
 
 /// The main devices of the backend that ran last.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,10 +50,6 @@ impl Mains {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.input.is_none() && self.output.is_none()
-    }
-
     /// Those of `self` that `running` does not have, or not with all their channels.
     pub fn missing(&self, running: &Mains) -> Mains {
         let miss =
@@ -65,13 +60,11 @@ impl Mains {
         }
     }
 
-    /// Those of `self` that are among the playback and capture devices, complete.
-    pub fn back(&self, playback: &[Dev], capture: &[Dev]) -> Mains {
-        let back = |want: &Option<Dev>, have: &[Dev]| want.clone().filter(|w| have.iter().any(|d| fits(d, w)));
-        Mains {
-            input: back(&self.input, capture),
-            output: back(&self.output, playback),
-        }
+    /// Whether `self` is known, and all of it is among the playback and capture devices.
+    fn back(&self, playback: &[Dev], capture: &[Dev]) -> bool {
+        // Where no channel count is known, more channels may follow.
+        let back = |want: &Dev, have: &[Dev]| want.channels > 0 && have.iter().any(|d| fits(d, want));
+        self.output.as_ref().is_some_and(|d| back(d, playback)) && self.input.as_ref().is_none_or(|d| back(d, capture))
     }
 }
 
@@ -108,8 +101,6 @@ struct Watch {
     pause: Duration,
     next_open: Instant,
     opened: Option<Instant>,
-    seen: (Vec<Dev>, Vec<Dev>),
-    changed: Instant,
     /// The next moment, once a second, at which any playback device will do.
     deadline: Instant,
 }
@@ -125,8 +116,6 @@ impl Watch {
             pause: RETRY,
             next_open: start,
             opened: None,
-            seen: Default::default(),
-            changed: start,
             deadline: start,
         }
     }
@@ -182,7 +171,8 @@ impl Watch {
             self.opened = Some(s.now());
         }
         let now = s.now();
-        if self.settled(s.devices(), due, now) {
+        let (playback, capture) = s.devices();
+        if due && !playback.is_empty() || self.wanted.back(&playback, &capture) {
             s.close();
             return Step::Ready;
         }
@@ -193,24 +183,6 @@ impl Watch {
             self.next_open = now;
         }
         self.poll(now, self.deadline)
-    }
-
-    /// Whether audio should start with these devices.
-    fn settled(&mut self, devices: (Vec<Dev>, Vec<Dev>), due: bool, now: Instant) -> bool {
-        if self.seen != devices {
-            self.seen = devices;
-            self.changed = now;
-        }
-        let (playback, capture) = &self.seen;
-        if playback.is_empty() {
-            return false;
-        }
-        let back = self.wanted.back(playback, capture);
-        let all = back == self.wanted;
-        // Where no channel count is known, more channels may follow.
-        let known = |d: &Option<Dev>| d.as_ref().is_none_or(|d| d.channels > 0);
-        let known = back.output.is_some() && known(&back.output) && known(&back.input);
-        due || all && (known || now.saturating_duration_since(self.changed) >= QUIET)
     }
 }
 
@@ -487,10 +459,46 @@ mod tests {
         let mut f = Fake::new(&[(100, FOREVER)], list.clone());
         let at = f.run(&mut watch(&cfg("", ""), &last, &f), 5000).unwrap();
         assert!((300..400).contains(&at), "{at}");
-        // At the first start nothing is known: the list has to rest.
-        let mut f = Fake::new(&[(100, FOREVER)], list);
-        let at = f.run(&mut watch(&cfg("", ""), &Mains::default(), &f), 5000).unwrap();
-        assert!((600..700).contains(&at), "{at}");
+        // Nothing ran yet, so more may follow: the once-a-second look decides.
+        for c in [cfg("", ""), cfg("", "Out"), cfg("Mic", "Out")] {
+            let mut f = Fake::new(&[(100, FOREVER)], list.clone());
+            assert_eq!(f.run(&mut watch(&c, &Mains::default(), &f), 5000), Some(1000));
+        }
+    }
+
+    /// Sound that returns sooner must not cost anybody their device. Whatever comes back in
+    /// whatever order: before the main devices are complete, audio starts only at the moments the
+    /// program looked at before, once a second.
+    #[test]
+    fn an_early_start_always_has_the_main_devices() {
+        let last = mains(Some(dev("Mic", 2)), Some(dev("Out", 2)));
+        let (mut early, mut without) = (0, 0);
+        for other in (0..2500).step_by(170) {
+            for half in (0..2500).step_by(170) {
+                for mic in (0..2500).step_by(170) {
+                    let full = half + 60;
+                    let at = |t: u64| {
+                        let some = |on: bool, d: Dev| on.then_some(d);
+                        let out = if t >= full { dev("Out", 2) } else { dev("Out", 1) };
+                        let play = [some(t >= other, dev("HDMI", 8)), some(t >= half, out)];
+                        let play: Vec<_> = play.into_iter().flatten().collect();
+                        (play, some(t >= mic, dev("Mic", 2)).into_iter().collect::<Vec<_>>())
+                    };
+                    let mut times = [other, half, full, mic];
+                    times.sort();
+                    let list = times.map(|t| (t, at(t).0, at(t).1)).to_vec();
+                    for c in [cfg("Mic", "Out"), cfg("Mic", ""), cfg("", "")] {
+                        let mut f = Fake::new(&[(0, FOREVER)], list.clone());
+                        let start = f.run(&mut watch(&c, &last, &f), 9000).expect("ready");
+                        let complete = start >= full && (c.wasapi_in.is_empty() || start >= mic);
+                        assert!(complete || start.is_multiple_of(1000), "{times:?}: {start}");
+                        early += !start.is_multiple_of(1000) as u32;
+                        without += !complete as u32;
+                    }
+                }
+            }
+        }
+        assert!(early > 0 && without > 0, "{early} {without}");
     }
 
     /// The program used to look once a second and take what was there. Whatever is missing or
@@ -527,18 +535,20 @@ mod tests {
             Mains::expected(&cfg("New", "Card"), &last),
             mains(Some(dev("New", 0)), Some(dev("Card", 0)))
         );
-        assert!(Mains::expected(&cfg("", ""), &Mains::default()).is_empty());
+        assert_eq!(Mains::expected(&cfg("", ""), &Mains::default()), Mains::default());
         let want = Mains::expected(&cfg("Mic", "Out"), &last);
         // Another output, and half a microphone.
         let running = mains(Some(dev("Mic", 1)), Some(dev("HDMI", 8)));
         assert_eq!(want.missing(&running), want);
-        assert!(want.missing(&last).is_empty());
+        assert_eq!(want.missing(&last), Mains::default());
         assert_eq!(
             want.missing(&mains(None, Some(dev("Out", 2)))),
             mains(last.input.clone(), None)
         );
-        assert!(want.back(&[dev("HDMI", 8), dev("Out", 1)], &[]).is_empty());
-        assert_eq!(want.back(&[dev("Out", 2)], &[dev("Mic", 1)]), mains(None, last.output));
+        assert!(!want.back(&[dev("HDMI", 8), dev("Out", 1)], &[dev("Mic", 2)]));
+        assert!(!want.back(&[dev("Out", 2)], &[dev("Mic", 1)]));
+        assert!(want.back(&[dev("Out", 2)], &[dev("Mic", 2)]));
+        assert!(!Mains::default().back(&[dev("Out", 2)], &[]));
     }
 
     #[test]

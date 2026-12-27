@@ -1396,7 +1396,7 @@ fn z_restart() {
     assert!(recovered, "app did not recover after the daemon came back");
 }
 
-/// A sound card on the private server, whose ports come and go one by one.
+/// A sound card on the private server, whose ports come one by one.
 struct Card {
     ac: AsyncClient<(), ()>,
     ports: Vec<Port<Phys>>,
@@ -1414,11 +1414,6 @@ impl Card {
         self.ports
             .push(self.ac.as_client().register_port(port, Phys(flags)).unwrap());
     }
-    fn clear(&mut self) {
-        for p in self.ports.drain(..) {
-            self.ac.as_client().unregister_port(p).unwrap();
-        }
-    }
     fn linked(&self) -> Vec<usize> {
         self.ports
             .iter()
@@ -1427,11 +1422,11 @@ impl Card {
     }
 }
 
-/// Devices that are back only seconds after the server, in pieces, as USB and Bluetooth ones are,
-/// while another output is there from the start: audio runs in the meantime and ends up on them.
+/// Main devices that are back only seconds after the server, as USB and Bluetooth ones can be:
+/// audio runs with what is there, plays on when they come, and uses them at its next start.
 #[test]
 #[ignore]
-fn z_devices_return_in_stages() {
+fn z_late_main_devices_change_nothing() {
     guard();
     let dir = std::env::var("PW_DIR").expect("PW_DIR = the private-pipewire.sh folder");
     let server = |cmd: &str| {
@@ -1439,7 +1434,15 @@ fn z_devices_return_in_stages() {
         let done = std::process::Command::new(script).args([cmd, &dir]).output();
         assert!(done.is_ok_and(|o| o.status.success()), "{cmd}");
     };
-    let (play, rec) = (PortFlags::IS_INPUT, PortFlags::IS_OUTPUT);
+    let plug = || {
+        let mut card = Card::plug("Card");
+        card.add("playback_FL", PortFlags::IS_INPUT);
+        card.add("playback_FR", PortFlags::IS_INPUT);
+        let mut mic = Card::plug("Mic");
+        mic.add("capture_1", PortFlags::IS_OUTPUT);
+        mic.add("capture_2", PortFlags::IS_OUTPUT);
+        (card, mic)
+    };
     let runs = |app: &App| {
         let i = app.audio.as_ref().map(|a| a.info().clone());
         i.map(|i| (i.out_name, i.out_ch, i.in_ch))
@@ -1448,72 +1451,33 @@ fn z_devices_return_in_stages() {
         let want = want.map(|(n, o, i)| (n.to_string(), o, i));
         let t0 = Instant::now();
         while runs(app) != want {
-            assert!(
-                t0.elapsed() < Duration::from_secs(10),
-                "{what}: {:?}, {:?}",
-                runs(app),
-                app.status
-            );
+            let late = t0.elapsed() >= Duration::from_secs(10);
+            assert!(!late, "{what}: {:?}, {:?}", runs(app), app.status);
             run(&mut || app.tick(), 20);
         }
     };
-    let bounce = |app: &mut App| {
-        server("stop");
-        until(app, "loss", None);
-        server("start");
-    };
 
-    // A card whose second channel is late, and a microphone long after the output.
-    let mut card = Card::plug("Card");
-    card.add("playback_FL", play);
-    card.add("playback_FR", play);
-    let mut mic = Card::plug("Mic");
-    mic.add("capture_1", rec);
-    mic.add("capture_2", rec);
+    let cards = plug();
     let mut cfg = probe_cfg();
     cfg.wasapi_out = "Card".into();
     cfg.wasapi_in = "Mic".into();
     let mut app = start_app(vec![track("T1", 0), master()], cfg, vec![]);
     until(&mut app, "before", Some(("Card", 2, 2)));
-    drop((card, mic));
-    bounce(&mut app);
+    drop(cards);
+    server("stop");
+    until(&mut app, "loss", None);
+    server("start");
     until(&mut app, "meantime", Some(("Test Sink", 2, 0)));
-    let mut card = Card::plug("Card");
-    card.add("playback_FL", play);
-    run(&mut || app.tick(), 700);
-    card.add("playback_FR", play);
-    until(&mut app, "the card is back", Some(("Card", 2, 0)));
+    let node = node_serial();
+    let (card, mic) = plug();
     run(&mut || app.tick(), 2500);
-    let mut mic = Card::plug("Mic");
-    mic.add("capture_1", rec);
-    run(&mut || app.tick(), 700);
-    assert_eq!(runs(&app).unwrap().2, 0, "half a microphone is not taken");
-    mic.add("capture_2", rec);
-    until(&mut app, "the microphone is back", Some(("Card", 2, 2)));
+    assert_eq!(runs(&app), Some(("Test Sink".into(), 2, 0)));
+    assert_eq!(node_serial(), node, "a new client");
+    assert_eq!((card.linked(), mic.linked()), (vec![0, 0], vec![0, 0]));
+    app.restart_audio();
+    until(&mut app, "after a restart", Some(("Card", 2, 2)));
     run(&mut || app.tick(), 300);
     assert_eq!((card.linked(), mic.linked()), (vec![1, 1], vec![1, 1]));
-
-    // A headset that is back as a telephone first and changes to stereo, with other ports.
-    drop((card, mic));
-    let mut set = Card::plug("Headset");
-    set.add("playback_FL", play);
-    set.add("playback_FR", play);
-    app.sess.audio.wasapi_out = "Headset".into();
-    app.sess.audio.wasapi_in = String::new();
-    app.restart_audio();
-    until(&mut app, "headset", Some(("Headset", 2, 0)));
-    drop(set);
-    bounce(&mut app);
-    let mut set = Card::plug("Headset");
-    set.add("playback_MONO", play);
-    set.add("capture_MONO", rec);
-    run(&mut || app.tick(), 2500);
-    set.clear();
-    set.add("playback_FL", play);
-    set.add("playback_FR", play);
-    until(&mut app, "headset in stereo", Some(("Headset", 2, 0)));
-    run(&mut || app.tick(), 300);
-    assert_eq!(set.linked(), [1, 1]);
     stop_app(app);
 }
 
