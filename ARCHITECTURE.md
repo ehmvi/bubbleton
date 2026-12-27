@@ -172,12 +172,12 @@ Shared state between threads:
     - audio restarts by itself when the server's sample rate changes, when the server comes back
       or gets its first output device;
     - on Linux a lost server is waited for on a helper thread (`audio::Wait`), so a server that
-      hangs cannot stop the UI. While PipeWire's socket does not answer, the thread only looks
-      for that socket (every 25 ms, after 5 s every 100 ms) and opens a client at most once a
-      second, then every 5 s. JACK2 has no such socket: a client is tried once a second. Audio
-      starts once the main devices that ran before are back, a second after the first playback
-      device at the latest, and not twice within a second. Starting on the first port would
-      lose the microphone or pick another output;
+      hangs cannot stop the UI by itself. The thread looks for PipeWire's socket every 25 ms,
+      after 5 s every 100 ms, and opens a client once a second even without one: JACK2 has no
+      such socket, and PipeWire's configuration can name another. Audio starts as soon as the
+      main devices that ran before are back, and otherwise with any output at the next full
+      second. A main device that follows within 30 s, complete, starts audio once more, so a
+      late USB or Bluetooth device is not lost. Starts after a wait are a second apart;
     - on Linux another program may change the buffer size while audio runs, without a restart.
       Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
       The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that

@@ -1162,6 +1162,18 @@ impl Backend {
         self.st.lost.load(Ordering::Relaxed)
     }
 
+    /// Those of `late` that are there now and that a new start would use. `out` is the configured
+    /// output.
+    pub fn returned(&self, late: &Mains, out: &str) -> Mains {
+        let c = self.client();
+        let list = |flag| audio_ports(c, flag | PortFlags::IS_PHYSICAL);
+        let (playback, capture) = (list(PortFlags::IS_INPUT), list(PortFlags::IS_OUTPUT));
+        let mut back = late.back(&dev_list(&playback, &[]), &dev_list(&capture, &[]));
+        let picked = pick_output(&playback, out);
+        back.output = back.output.filter(|d| picked == Some(d.name.as_str()));
+        back
+    }
+
     /// The main devices in use, to be waited for after the server went away.
     pub fn mains(&self) -> Mains {
         let dev = |g: &Group| {

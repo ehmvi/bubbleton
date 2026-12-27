@@ -2,9 +2,9 @@
 //! can start again. The UI thread never asks a missing or half-started server itself.
 //!
 //! Opening a JACK client costs a thread and a configuration read, so while PipeWire's socket does
-//! not answer only a `connect` is tried. An answering server is asked for its devices until those
-//! that ran before are back: starting on the first port to show up would leave a mixer without
-//! its microphone, or on the wrong output, for good.
+//! not answer a client is tried once a second only. An answering server is asked for its devices,
+//! and audio starts at once when those that ran before are back. It does not wait for them
+//! longer than a second: the mixer starts again when one of them follows ([`Mains::back`]).
 use super::Dev;
 use super::jack::{audio_ports, dev_list, open_query, request_rate_fn};
 use crate::model::AudioCfg;
@@ -25,22 +25,59 @@ const FRESH: Duration = Duration::from_secs(5);
 /// not keep the UI thread starting audio.
 const BACKOFF: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(1);
-/// Longest pause between attempts without an answering PipeWire socket, where one is expected.
-const BLIND: Duration = Duration::from_secs(5);
 /// How long the list of devices must stay the same when none is known to be missing.
 const QUIET: Duration = Duration::from_millis(200);
-/// How long a missing device is waited for once another playback device is there.
-const GRACE: Duration = Duration::from_secs(1);
-
-/// A server was reached although no known PipeWire socket answered (PipeWire's own configuration
-/// can name another one): the socket says nothing here.
-static ELSEWHERE: AtomicBool = AtomicBool::new(false);
 
 /// The main devices of the backend that ran last.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mains {
     pub input: Option<Dev>,
     pub output: Option<Dev>,
+}
+
+impl Mains {
+    /// The devices audio should run with: those `cfg` names, or else the output that played last.
+    /// The channel counts are those of the last run, 0 where not known.
+    pub fn expected(cfg: &AudioCfg, last: &Mains) -> Mains {
+        let named = |name: &str, last: &Option<Dev>| {
+            (!name.is_empty()).then(|| Dev {
+                name: name.to_string(),
+                channels: last.as_ref().filter(|d| d.name == name).map_or(0, |d| d.channels),
+            })
+        };
+        Mains {
+            input: named(&cfg.wasapi_in, &last.input),
+            output: named(&cfg.wasapi_out, &last.output).or(last.output.clone()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input.is_none() && self.output.is_none()
+    }
+
+    /// Those of `self` that `running` does not have, or not with all their channels.
+    pub fn missing(&self, running: &Mains) -> Mains {
+        let miss =
+            |want: &Option<Dev>, run: &Option<Dev>| want.clone().filter(|w| !run.as_ref().is_some_and(|r| fits(r, w)));
+        Mains {
+            input: miss(&self.input, &running.input),
+            output: miss(&self.output, &running.output),
+        }
+    }
+
+    /// Those of `self` that are among the playback and capture devices, complete.
+    pub fn back(&self, playback: &[Dev], capture: &[Dev]) -> Mains {
+        let back = |want: &Option<Dev>, have: &[Dev]| want.clone().filter(|w| have.iter().any(|d| fits(d, w)));
+        Mains {
+            input: back(&self.input, capture),
+            output: back(&self.output, playback),
+        }
+    }
+}
+
+/// Whether `have` is the device `want`, with all the channels known of it.
+fn fits(have: &Dev, want: &Dev) -> bool {
+    have.name == want.name && have.channels >= want.channels.max(1)
 }
 
 /// What the wait sees of the server; a stand-in in tests.
@@ -62,11 +99,7 @@ enum Step {
 }
 
 struct Watch {
-    /// Devices to wait for, with the least number of channels (0 = not known).
-    output: Option<Dev>,
-    input: Option<Dev>,
-    /// Longest pause between attempts while no socket answers.
-    blind: Duration,
+    wanted: Mains,
     /// Not before this: see [`RETRY`].
     earliest: Instant,
     /// Last change for the better; the short [`POLL`] counts from here.
@@ -76,22 +109,16 @@ struct Watch {
     next_open: Instant,
     opened: Option<Instant>,
     seen: (Vec<Dev>, Vec<Dev>),
-    first_device: Option<Instant>,
     changed: Instant,
+    /// The next moment, once a second, at which any playback device will do.
+    deadline: Instant,
 }
 
 impl Watch {
-    fn new(cfg: &AudioCfg, last: &Mains, blind: Duration, earliest: Instant, now: Instant) -> Watch {
+    fn new(cfg: &AudioCfg, last: &Mains, earliest: Instant, now: Instant) -> Watch {
         let start = now.max(earliest);
-        let known = |name: &str, last: &Option<Dev>| Dev {
-            name: name.to_string(),
-            channels: last.as_ref().filter(|d| d.name == name).map_or(0, |d| d.channels),
-        };
-        let wanted = |name: &str, last: &Option<Dev>| (!name.is_empty()).then(|| known(name, last));
         Watch {
-            output: wanted(&cfg.wasapi_out, &last.output).or(last.output.clone()),
-            input: wanted(&cfg.wasapi_in, &last.input),
-            blind,
+            wanted: Mains::expected(cfg, last),
             earliest,
             fresh: start,
             answering: false,
@@ -99,20 +126,29 @@ impl Watch {
             next_open: start,
             opened: None,
             seen: Default::default(),
-            first_device: None,
             changed: start,
+            deadline: start,
         }
     }
 
-    fn poll(&self, now: Instant) -> Step {
+    /// Until the next look, `due` or the deadline, whichever is first.
+    fn poll(&self, now: Instant, due: Instant) -> Step {
         let fresh = now.saturating_duration_since(self.fresh) < FRESH;
-        Step::Sleep(if fresh { POLL } else { POLL_LATER })
+        let left = due
+            .min(self.deadline)
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        Step::Sleep(left.min(if fresh { POLL } else { POLL_LATER }))
     }
 
     fn step(&mut self, s: &mut impl Server) -> Step {
         let now = s.now();
         if now < self.earliest {
             return Step::Sleep(self.earliest - now);
+        }
+        let due = now >= self.deadline;
+        while self.deadline <= now {
+            self.deadline += RETRY;
         }
         if self.opened.is_none() {
             if self.answering && now < self.next_open {
@@ -130,22 +166,23 @@ impl Watch {
                 }
             }
             if now < self.next_open {
-                return self.poll(now);
+                return self.poll(now, self.next_open);
             }
             if !s.open() {
                 // Counted from here: the attempt itself may have taken long.
-                self.next_open = s.now() + self.pause;
-                self.pause = (self.pause * 2).min(if answers { RETRY } else { self.blind });
+                let now = s.now();
+                self.next_open = now + self.pause;
+                self.pause = (self.pause * 2).min(RETRY);
                 return if answers {
-                    Step::Sleep(self.next_open - s.now())
+                    Step::Sleep(self.next_open - now)
                 } else {
-                    self.poll(now)
+                    self.poll(now, self.next_open)
                 };
             }
             self.opened = Some(s.now());
         }
         let now = s.now();
-        if self.settled(s.devices(), now) {
+        if self.settled(s.devices(), due, now) {
             s.close();
             return Step::Ready;
         }
@@ -155,34 +192,25 @@ impl Watch {
             self.opened = None;
             self.next_open = now;
         }
-        self.poll(now)
+        self.poll(now, self.deadline)
     }
 
     /// Whether audio should start with these devices.
-    fn settled(&mut self, devices: (Vec<Dev>, Vec<Dev>), now: Instant) -> bool {
-        if devices.0.is_empty() {
-            self.first_device = None;
-            self.seen = devices;
-            return false;
-        }
-        let first = *self.first_device.get_or_insert(now);
+    fn settled(&mut self, devices: (Vec<Dev>, Vec<Dev>), due: bool, now: Instant) -> bool {
         if self.seen != devices {
             self.seen = devices;
             self.changed = now;
         }
-        let wanted = [(&self.output, &self.seen.0), (&self.input, &self.seen.1)];
-        let mut known = self.output.is_some();
-        for (want, have) in wanted {
-            let Some(want) = want else { continue };
-            known &= want.channels > 0;
-            if !have
-                .iter()
-                .any(|d| d.name == want.name && d.channels >= want.channels.max(1))
-            {
-                return now.saturating_duration_since(first) >= GRACE;
-            }
+        let (playback, capture) = &self.seen;
+        if playback.is_empty() {
+            return false;
         }
-        known || now.saturating_duration_since(self.changed) >= QUIET
+        let back = self.wanted.back(playback, capture);
+        let all = back == self.wanted;
+        // Where no channel count is known, more channels may follow.
+        let known = |d: &Option<Dev>| d.as_ref().is_none_or(|d| d.channels > 0);
+        let known = back.output.is_some() && known(&back.output) && known(&back.input);
+        due || all && (known || now.saturating_duration_since(self.changed) >= QUIET)
     }
 }
 
@@ -207,8 +235,6 @@ fn sockets(var: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
 
 struct Real {
     sockets: Vec<PathBuf>,
-    pipewire: bool,
-    answered: bool,
     client: Option<Client>,
 }
 
@@ -220,15 +246,11 @@ impl Server for Real {
     fn answers(&mut self) -> bool {
         // The file first: that is one cheap call while there is none.
         let up = |p: &PathBuf| p.exists() && UnixStream::connect(p).is_ok();
-        self.answered = self.pipewire && self.sockets.iter().any(up);
-        self.answered
+        self.sockets.iter().any(up)
     }
 
     fn open(&mut self) -> bool {
         self.client = open_query();
-        if self.client.is_some() && !self.answered {
-            ELSEWHERE.store(true, Ordering::Relaxed);
-        }
         self.client.is_some()
     }
 
@@ -267,22 +289,16 @@ impl Wait {
         let flags = Arc::new(Flags::default());
         let since = Instant::now();
         let earliest = retried.map_or(since, |t| t + RETRY);
-        // Only PipeWire's libjack has this function; JACK2 has another socket.
-        let pipewire = request_rate_fn(|_| ()).is_some();
-        let blind = if pipewire && !ELSEWHERE.load(Ordering::Relaxed) {
-            BLIND
-        } else {
-            RETRY
-        };
-        let mut watch = Watch::new(cfg, last, blind, earliest, since);
+        let mut watch = Watch::new(cfg, last, earliest, since);
         let f = flags.clone();
         let thread = std::thread::Builder::new()
             .name("bubbleton-audio-wait".into())
             .spawn(move || {
                 let mut server = Real {
-                    sockets: sockets(|k| std::env::var(k).ok()),
-                    pipewire,
-                    answered: false,
+                    // Only PipeWire's libjack has this function; JACK2 has another socket.
+                    sockets: request_rate_fn(|_| ())
+                        .map(|()| sockets(|k| std::env::var(k).ok()))
+                        .unwrap_or_default(),
                     client: None,
                 };
                 while !f.stop.load(Ordering::Acquire) {
@@ -428,7 +444,7 @@ mod tests {
         Mains { input, output }
     }
     fn watch(c: &AudioCfg, last: &Mains, f: &Fake) -> Watch {
-        Watch::new(c, last, BLIND, f.t0, f.t0)
+        Watch::new(c, last, f.t0, f.t0)
     }
     const FOREVER: u64 = u64::MAX;
 
@@ -437,10 +453,10 @@ mod tests {
         let mut f = Fake::new(&[], vec![]);
         let mut w = watch(&cfg("", "Out"), &Mains::default(), &f);
         assert_eq!(f.run(&mut w, 3_600_000), None);
-        // An hour: a client is opened far less often than once a second, and the socket is
-        // looked at less often once the server stays away.
-        assert!(f.opens.len() <= 725, "{}", f.opens.len());
-        assert!(f.looks <= 36_200, "{}", f.looks);
+        // An hour: a client once a second at most, and the socket is looked at less often once
+        // the server stays away.
+        assert!(f.opens.len() <= 3600, "{}", f.opens.len());
+        assert!(f.looks <= 41_000, "{}", f.looks);
     }
 
     #[test]
@@ -472,13 +488,57 @@ mod tests {
         let at = f.run(&mut watch(&cfg("", ""), &last, &f), 5000).unwrap();
         assert!((300..400).contains(&at), "{at}");
         // At the first start nothing is known: the list has to rest.
-        let mut f = Fake::new(&[(100, FOREVER)], list.clone());
+        let mut f = Fake::new(&[(100, FOREVER)], list);
         let at = f.run(&mut watch(&cfg("", ""), &Mains::default(), &f), 5000).unwrap();
         assert!((600..700).contains(&at), "{at}");
-        // One that never comes does not keep the others silent.
-        let mut f = Fake::new(&[(100, FOREVER)], list);
-        let at = f.run(&mut watch(&cfg("Gone", ""), &last, &f), 5000).unwrap();
-        assert!((1100..1300).contains(&at), "{at}");
+    }
+
+    /// The program used to look once a second and take what was there. Whatever is missing or
+    /// late, it never waits longer than that.
+    #[test]
+    fn never_later_than_a_look_once_a_second() {
+        let last = mains(Some(dev("Mic", 2)), Some(dev("Out", 2)));
+        for up in (0..3000).step_by(130) {
+            for after in [0, 40, 450, 990, 1700] {
+                for socket in [true, false] {
+                    for want in [cfg("Mic", "Out"), cfg("Gone", ""), cfg("", ""), cfg("", "Gone")] {
+                        for last in [&last, &Mains::default()] {
+                            // A new device every 150 ms, so that the list does not rest.
+                            let list =
+                                (0..40).map(|n| (up + after + n * 150, vec![dev("Other", 1 + n as usize)], vec![]));
+                            let mut f = Fake::new(&[(up, FOREVER)], list.collect());
+                            f.socket = socket;
+                            let at = f.run(&mut watch(&want, last, &f), 9000).expect("ready");
+                            let old = (up + after).div_ceil(1000) * 1000;
+                            assert!(at <= old, "{at} > {old}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_missing_and_what_is_back() {
+        let last = mains(Some(dev("Mic", 2)), Some(dev("Out", 2)));
+        // The configured names count, and the channels of the last run where the names agree.
+        assert_eq!(Mains::expected(&cfg("Mic", ""), &last), last);
+        assert_eq!(
+            Mains::expected(&cfg("New", "Card"), &last),
+            mains(Some(dev("New", 0)), Some(dev("Card", 0)))
+        );
+        assert!(Mains::expected(&cfg("", ""), &Mains::default()).is_empty());
+        let want = Mains::expected(&cfg("Mic", "Out"), &last);
+        // Another output, and half a microphone.
+        let running = mains(Some(dev("Mic", 1)), Some(dev("HDMI", 8)));
+        assert_eq!(want.missing(&running), want);
+        assert!(want.missing(&last).is_empty());
+        assert_eq!(
+            want.missing(&mains(None, Some(dev("Out", 2)))),
+            mains(last.input.clone(), None)
+        );
+        assert!(want.back(&[dev("HDMI", 8), dev("Out", 1)], &[]).is_empty());
+        assert_eq!(want.back(&[dev("Out", 2)], &[dev("Mic", 1)]), mains(None, last.output));
     }
 
     #[test]
@@ -525,21 +585,18 @@ mod tests {
     fn a_start_that_did_not_last_puts_the_next_one_off() {
         let mut f = Fake::new(&[(0, FOREVER)], vec![(0, vec![dev("Out", 2)], vec![])]);
         let last = mains(None, Some(dev("Out", 2)));
-        let mut w = Watch::new(&cfg("", ""), &last, BLIND, f.t0 + RETRY, f.t0);
+        let mut w = Watch::new(&cfg("", ""), &last, f.t0 + RETRY, f.t0);
         assert_eq!(f.run(&mut w, 5000), Some(1000));
         assert_eq!(f.opens, [1000]);
     }
 
     #[test]
-    fn a_server_without_a_known_socket_is_found_by_asking() {
-        for (blind, most) in [(RETRY, 1100), (BLIND, 5100)] {
-            let mut f = Fake::new(&[(20_500, FOREVER)], vec![(0, vec![dev("Out", 2)], vec![])]);
-            f.socket = false;
-            let last = mains(None, Some(dev("Out", 2)));
-            let mut w = Watch::new(&cfg("", ""), &last, blind, f.t0, f.t0);
-            let at = f.run(&mut w, 60_000).expect("ready");
-            assert!(at - 20_500 <= most, "{at}");
-        }
+    fn a_server_without_a_known_socket_is_found_within_a_second() {
+        let mut f = Fake::new(&[(20_500, FOREVER)], vec![(0, vec![dev("Out", 2)], vec![])]);
+        f.socket = false;
+        let last = mains(None, Some(dev("Out", 2)));
+        let at = f.run(&mut watch(&cfg("", ""), &last, &f), 60_000).expect("ready");
+        assert!(at - 20_500 <= 1000, "{at}");
     }
 
     #[test]

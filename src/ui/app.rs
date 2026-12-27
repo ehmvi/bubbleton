@@ -130,6 +130,9 @@ pub struct State {
     /// The main devices of the backend that ran last, for the next `wait`.
     #[cfg(target_os = "linux")]
     mains: crate::audio::Mains,
+    /// Main devices that were not back when a `wait` led to a start.
+    #[cfg(target_os = "linux")]
+    late: Option<Late>,
     /// When a `wait` last led to a start.
     #[cfg(target_os = "linux")]
     retried: Option<Instant>,
@@ -138,6 +141,19 @@ pub struct State {
     /// ramps, held notes and loudness to it, and the prune of maps and sidechain sources in
     /// `rebuild_engine` would miss it.
     pub(super) retired: Vec<u32>,
+}
+
+/// How long after a start a main device that was still missing is taken back into use.
+/// Later it counts as plugged in by hand, which changes nothing by itself.
+#[cfg(target_os = "linux")]
+const LATE: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+struct Late {
+    missing: crate::audio::Mains,
+    until: Instant,
+    /// Not looked for since the start: it may have come before the server told us about devices.
+    unseen: bool,
 }
 
 /// What to say when `now` samples run instead of the `chosen` ones.
@@ -553,7 +569,11 @@ impl App {
             #[cfg(target_os = "linux")]
             {
                 self.core.retried = Some(Instant::now());
+                let expected = crate::audio::Mains::expected(&self.sess.audio, &self.core.mains);
+                self.restart_audio();
+                self.expect_late(expected, Instant::now() + LATE);
             }
+            #[cfg(target_os = "macos")]
             self.restart_audio();
         }
         #[cfg(target_os = "linux")]
@@ -567,7 +587,10 @@ impl App {
         #[cfg(target_os = "linux")]
         self.program_tick();
         // A device that appeared later: give the strips that name it their ports.
-        if self.audio.as_ref().is_some_and(|a| a.devices_changed()) {
+        let devices_changed = self.audio.as_ref().is_some_and(|a| a.devices_changed());
+        #[cfg(target_os = "linux")]
+        self.late_tick(devices_changed);
+        if devices_changed {
             self.core.extra = None;
             self.need_rebuild = true;
             // The backend links a ticked MIDI input that appears later: say so.
@@ -595,6 +618,37 @@ impl App {
             && (self.core.save_error.is_none() || since >= SAVE_RETRY)
         {
             self.save_session(false);
+        }
+    }
+
+    /// After a start: what of `expected` is not running is taken back when it comes until `until`.
+    #[cfg(target_os = "linux")]
+    fn expect_late(&mut self, expected: crate::audio::Mains, until: Instant) {
+        let missing = self.audio.as_ref().map(|b| expected.missing(&b.mains()));
+        self.core.late = missing.filter(|m| !m.is_empty()).map(|missing| Late {
+            missing,
+            until,
+            unseen: true,
+        });
+    }
+
+    /// Starts audio again when a main device follows that was not back with the server: USB and
+    /// Bluetooth devices can take seconds longer than the first output.
+    #[cfg(target_os = "linux")]
+    fn late_tick(&mut self, devices_changed: bool) {
+        let (Some(late), Some(b)) = (&mut self.core.late, &self.audio) else {
+            return;
+        };
+        if Instant::now() >= late.until {
+            self.core.late = None;
+        } else if std::mem::take(&mut late.unseen) || devices_changed {
+            let back = b.returned(&late.missing, &self.sess.audio.wasapi_out);
+            if !back.is_empty() {
+                // Once for each device, whatever the start makes of it.
+                let (rest, until) = (late.missing.missing(&back), late.until);
+                self.restart_audio();
+                self.expect_late(rest, until);
+            }
         }
     }
 
@@ -861,6 +915,11 @@ impl App {
         #[cfg(target_os = "linux")]
         if let Some(b) = &self.audio {
             self.core.mains = b.mains();
+            // The server went again before all devices were back: they are still expected.
+            if let Some(l) = self.core.late.take() {
+                self.core.mains.input = l.missing.input.or(self.core.mains.input.take());
+                self.core.mains.output = l.missing.output.or(self.core.mains.output.take());
+            }
         }
         self.audio = None;
         self.core.wait = None;
