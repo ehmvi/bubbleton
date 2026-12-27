@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-27
+
 ### Fixed
 
 - A busy or slow disk no longer freezes the window while the session is saved.
