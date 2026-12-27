@@ -152,7 +152,8 @@ Shared state between threads:
       written through a temporary file, `sync_all` and a rename;
     - an autosave writes a copy of the session on a thread of its own, so a slow disk never holds
       the window. There is one at a time, and the next takes the mixer as it is once that one has
-      ended. Saves the caller relies on (quit, after a panic) wait for it, then write themselves.
+      ended. Saves the caller relies on (quit, after a panic) wait for it, then write themselves;
+      quitting waits first of all, so that nothing else it does can end the program meanwhile.
       So `session.tmp` has one writer and an older session never replaces a newer one. When the
       thread cannot start or panics, the UI thread saves;
     - the session is saved at quit even while plugins are loading (unloaded devices keep the

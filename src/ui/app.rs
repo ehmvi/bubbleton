@@ -98,6 +98,8 @@ struct Loader {
 struct Autosave {
     writer: JoinHandle<std::io::Result<()>>,
     started: Instant,
+    /// It took over the mark that a plugin was edited, which comes back if it fails.
+    edited: bool,
     /// The status told that it takes long.
     slow: bool,
 }
@@ -201,6 +203,10 @@ fn plugin_edited() -> bool {
     crate::plugin::vst2::PLUGIN_EDITED.load(Ordering::Relaxed)
         || crate::plugin::vst3::PLUGIN_EDITED.load(Ordering::Relaxed)
         || crate::plugin::clap::PLUGIN_EDITED.load(Ordering::Relaxed)
+}
+
+fn mark_plugin_edited() {
+    crate::plugin::vst2::PLUGIN_EDITED.store(true, Ordering::Relaxed);
 }
 
 fn clear_plugin_edited() {
@@ -947,6 +953,7 @@ impl App {
     /// Saves the session and returns once it is on the disk or could not be written. `force`
     /// also collects plugin states first.
     pub fn save_session(&mut self, force: bool) {
+        self.end_autosave();
         self.collect_states(force);
         self.write_session();
     }
@@ -980,6 +987,7 @@ impl App {
     fn autosave(&mut self) {
         self.collect_states(false);
         // Edits plugins tell of from here on belong to the next save.
+        let edited = plugin_edited();
         clear_plugin_edited();
         let mut sess = self.sess.clone();
         sess.strips = self.chans.iter().map(|c| c.s.clone()).collect();
@@ -993,10 +1001,16 @@ impl App {
                 self.core.autosave = Some(Autosave {
                     writer,
                     started: Instant::now(),
+                    edited,
                     slow: false,
                 });
             }
-            Err(_) => self.write_session(),
+            Err(_) => {
+                if edited {
+                    mark_plugin_edited();
+                }
+                self.write_session();
+            }
         }
     }
 
@@ -1011,22 +1025,28 @@ impl App {
             }
             return;
         }
+        self.end_autosave();
+    }
+
+    /// Waits for the autosave, if there is one, and takes its outcome.
+    fn end_autosave(&mut self) {
         let Some(save) = self.core.autosave.take() else { return };
-        match save.writer.join() {
+        let outcome = save.writer.join();
+        if save.edited && !matches!(outcome, Ok(Ok(()))) {
+            mark_plugin_edited();
+        }
+        match outcome {
             Ok(saved) => self.session_saved(saved),
-            // The writer panicked: this save is made here instead.
-            Err(_) => self.write_session(),
+            // The writer panicked: this save is made here instead, with the edits made since.
+            Err(_) => self.save_session(false),
         }
     }
 
     /// Writes the session file from the descriptions as they are (no state collection) and
     /// waits for the disk.
     fn write_session(&mut self) {
-        // Both use the same temporary file, and this session is the newer one. How the autosave
-        // ended does not matter: all it held is written again.
-        if let Some(save) = self.core.autosave.take() {
-            let _ = save.writer.join();
-        }
+        // Every caller ended the autosave first: both use the same temporary file.
+        debug_assert!(self.core.autosave.is_none());
         // The file gets the newest edits too, and undo must still hear of them.
         self.note_edits();
         self.sess.strips = self.chans.iter().map(|c| c.s.clone()).collect();
@@ -1148,6 +1168,8 @@ impl App {
     /// file (`sync_plugin_states` skips them), so nothing half-loaded is written, and the
     /// changes made meanwhile (faders, names, strips, preset name) are not lost.
     pub fn shutdown(&mut self) {
+        // First, so that nothing that goes wrong below ends the program in the middle of it.
+        self.end_autosave();
         self.core.programs = programs::Programs::default();
         #[cfg(target_os = "macos")]
         self.sync_plugin_states();
@@ -2554,7 +2576,7 @@ mod tests {
     }
 
     /// Lets the autosave end, and the tick see it.
-    fn end_autosave(app: &mut App) {
+    fn finish_autosave(app: &mut App) {
         assert!(app.core.autosave.is_some(), "no autosave was started");
         while !app.core.autosave.as_ref().unwrap().writer.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
@@ -2575,6 +2597,7 @@ mod tests {
         app.core.autosave = Some(Autosave {
             writer,
             started: Instant::now(),
+            edited: false,
             slow: false,
         });
         write
@@ -2621,12 +2644,12 @@ mod tests {
         assert!(!dir.join("session.json").exists());
         answer.send(()).unwrap();
         // A pipe cannot be flushed to a disk, so this save fails, and the next one works.
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         assert!(disk.join().unwrap().unwrap() > 0);
         assert!(app.status.starts_with("Could not save the session"), "{}", app.status);
         app.last_save = ago(11);
         app.tick();
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         assert!(!app.unsaved() && app.status.is_empty());
         let (s, _) = persist::load_session_from(&dir.join("session.json"));
         assert_eq!(s.strips[0].vol, -19.0);
@@ -2675,12 +2698,12 @@ mod tests {
         assert!(!app.unsaved());
         app.chans[0].s.name = "New".into();
         app.touch();
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         assert_eq!(saved().strips[0].name, "Old");
         assert!(app.unsaved());
         app.last_save = ago(3);
         app.tick();
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         assert_eq!(saved().strips[0].name, "New");
         assert!(!app.unsaved());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2694,9 +2717,10 @@ mod tests {
         app.core.autosave = Some(Autosave {
             writer: std::thread::spawn(|| panic!("writer panic (expected by this test)")),
             started: Instant::now(),
+            edited: false,
             slow: false,
         });
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         let (s, _) = persist::load_session_from(&dir.join("session.json"));
         assert_eq!(s.strips[0].name, "Kept");
         assert_eq!(app.status, "");
@@ -2718,8 +2742,208 @@ mod tests {
         assert_eq!(app.status, "Other");
         app.status = app.core.save_error.clone().unwrap();
         write.send(()).unwrap();
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         assert_eq!(app.status, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device whose state is a number the test sets.
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicU64>);
+    impl device::Processor for Counted {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+        fn state(&self) -> Vec<u8> {
+            self.0.load(Ordering::SeqCst).to_be_bytes().to_vec()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Puts a [`Counted`] device of this kind alone on a strip.
+    fn counted(app: &mut App, strip: usize, kind: device::DevKind) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        app.chans[strip].s.plugins = vec![PluginDesc::builtin("test:counted", "Counted")];
+        app.chans[strip].live = vec![Live::Dev(std::sync::Arc::new(device::Device {
+            path: String::new(),
+            cid: String::new(),
+            name: "Counted".into(),
+            kind,
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            busy_ns: Default::default(),
+            invalid: Default::default(),
+            imp: Box::new(Counted(n.clone())),
+        }))];
+        n
+    }
+
+    /// Any order of edits, ticks, bad disks, panics and quits. The file always parses, holds
+    /// the mixer of one moment, never goes back to an older one, and holds every edit once
+    /// the mixer has settled or has been quit. In a process of its own, since the edit marks
+    /// belong to all plugins.
+    #[test]
+    fn no_order_of_events_loses_the_session() {
+        use persist::fault::{self, Fault};
+        if isolated_home().is_none() {
+            return;
+        }
+        // SAVE_TEST_SEED=n runs that one alone.
+        let one = std::env::var("SAVE_TEST_SEED").ok().and_then(|s| s.parse().ok());
+        let rounds = std::env::var("SAVE_TEST_ROUNDS").map_or(60, |s| s.parse().unwrap());
+        for seed in one.map_or(0..rounds, |s: u32| s..s + 1) {
+            clear_plugin_edited();
+            let (mut app, dir) = temp_app("any-order");
+            let path = dir.join("session.json");
+            let builtin = counted(&mut app, 0, device::DevKind::Limiter);
+            let plugin = counted(&mut app, 1, device::DevKind::Vst3);
+            let mut rng = seed.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+            let mut below = move |n: u32| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng >> 16) % n
+            };
+            // Every state the mixer has had: strip name, built-in, plugin.
+            let mut had = vec![[0u64; 3]];
+            app.chans[0].s.name = "0".into();
+            let edit = |app: &mut App, had: &mut Vec<[u64; 3]>, what: u32| {
+                let (mut now, n) = (*had.last().unwrap(), had.len() as u64);
+                now[what as usize] = n;
+                match what {
+                    0 => app.chans[0].s.name = n.to_string(),
+                    1 => builtin.store(n, Ordering::SeqCst),
+                    _ => plugin.store(n, Ordering::SeqCst),
+                }
+                // A plugin's edit comes with a mark of its own alone.
+                if what == 2 {
+                    mark_plugin_edited();
+                } else {
+                    app.touch();
+                }
+                had.push(now);
+            };
+            let mut seen = 0;
+            let mut look = |had: &[[u64; 3]]| {
+                let bytes = match std::fs::read(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && seen == 0 => return 0,
+                    read => read.unwrap(),
+                };
+                let s: Session = serde_json::from_slice(&bytes).expect("the file parses");
+                let state = |i: usize| {
+                    let hex = &s.strips[i].plugins[0].state;
+                    if hex.is_empty() {
+                        0
+                    } else {
+                        u64::from_str_radix(hex, 16).unwrap()
+                    }
+                };
+                let holds = [s.strips[0].name.parse().unwrap(), state(0), state(1)];
+                let at = had.iter().rposition(|h| *h == holds);
+                let at = at.unwrap_or_else(|| panic!("seed {seed}: {holds:?} never was"));
+                assert!(at >= seen, "seed {seed}: went back from {seen} to {at}");
+                seen = at;
+                at
+            };
+            for _ in 0..below(60) {
+                match below(12) {
+                    0..=3 => edit(&mut app, &mut had, below(3)),
+                    4..=8 => {
+                        app.last_save = ago([0, 3, 6, 11][below(4) as usize]);
+                        app.tick();
+                    }
+                    9 => std::thread::sleep(Duration::from_micros(below(3000).into())),
+                    10 => fault::arm(
+                        &path,
+                        match below(3) {
+                            0 => Fault::Slow(Duration::from_micros(below(4000).into())),
+                            1 => Fault::Full,
+                            _ => Fault::Die,
+                        },
+                    ),
+                    _ => app.save_session(below(2) == 0),
+                }
+                look(&had);
+            }
+            match below(8) {
+                // The window goes on until all is saved.
+                0..=2 => {
+                    fault::clear(&path);
+                    for _ in 0..3 {
+                        app.last_save = ago(11);
+                        app.tick();
+                        app.end_autosave();
+                    }
+                    assert!(!app.unsaved() && !plugin_edited(), "seed {seed}");
+                    assert_eq!(app.status, "", "seed {seed}");
+                }
+                // The disk fails for good: the last session stays.
+                3 => {
+                    for _ in 0..4 {
+                        fault::arm(&path, Fault::Full);
+                    }
+                    app.shutdown();
+                    look(&had);
+                    fault::clear(&path);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
+                end => {
+                    fault::clear(&path);
+                    if end < 6 {
+                        // A frame panics, perhaps with an autosave on its way.
+                        let frame = std::panic::AssertUnwindSafe(|| {
+                            app.last_save = ago(3);
+                            app.tick();
+                            edit(&mut app, &mut had, below(3));
+                            panic!("frame panic (expected by this test)");
+                        });
+                        assert!(std::panic::catch_unwind(frame).is_err());
+                    }
+                    if below(4) == 0 {
+                        // One failure is made up for by the second try.
+                        fault::arm(&path, Fault::Full);
+                    }
+                    app.shutdown();
+                }
+            }
+            assert_eq!(look(&had), had.len() - 1, "seed {seed}: an edit is missing");
+            assert!(!dir.join("session.tmp").exists());
+            fault::clear(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Quitting ends the autosave before anything else, so that a plugin that brings the
+    /// program down while its state is read does not take that save with it.
+    #[test]
+    fn quitting_ends_the_autosave_before_it_asks_the_plugins() {
+        struct Asked(std::path::PathBuf, std::sync::mpsc::Sender<bool>);
+        impl device::Processor for Asked {
+            fn prepare(&self, _: f64, _: usize) {}
+            fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+            fn state(&self) -> Vec<u8> {
+                let _ = self.1.send(self.0.exists());
+                vec![1]
+            }
+            fn set_state(&self, _: &[u8]) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let (mut app, dir) = temp_app("quit-order");
+        let (tx, asked) = std::sync::mpsc::channel();
+        counted(&mut app, 0, device::DevKind::Vst3);
+        let Live::Dev(dev) = &mut app.chans[0].live[0] else {
+            unreachable!()
+        };
+        std::sync::Arc::get_mut(dev).unwrap().imp = Box::new(Asked(dir.join("session.json"), tx));
+        let write = held_autosave(&mut app);
+        let disk = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            write.send(()).unwrap();
+        });
+        app.shutdown();
+        disk.join().unwrap();
+        assert!(asked.recv().unwrap(), "asked while the autosave was not on the disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2740,11 +2964,10 @@ mod tests {
         edited.store(true, Ordering::Relaxed);
         app.last_save = ago(3);
         app.tick();
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         let told = "Could not save the session, will try again: ";
         assert!(app.status.starts_with(told), "{}", app.status);
-        // The plugin's edit was read for this save, and is written by the next one.
-        assert!(app.unsaved() && !plugin_edited());
+        assert!(app.unsaved() && plugin_edited());
 
         // Not again before its time, whatever else the status says meanwhile.
         app.status = "Other".into();
@@ -2754,13 +2977,13 @@ mod tests {
         assert_eq!(app.status, "Other");
         app.last_save = ago(11);
         app.tick();
-        end_autosave(&mut app);
-        assert!(app.status.starts_with(told) && app.unsaved());
+        finish_autosave(&mut app);
+        assert!(app.status.starts_with(told) && app.unsaved() && plugin_edited());
 
         std::fs::remove_dir(&block).unwrap();
         app.last_save = ago(11);
         app.tick();
-        end_autosave(&mut app);
+        finish_autosave(&mut app);
         assert_eq!(app.status, "");
         assert!(!app.unsaved() && !plugin_edited());
         let saved = || persist::load_session_from(&dir.join("session.json")).0;
