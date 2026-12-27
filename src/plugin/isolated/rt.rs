@@ -216,8 +216,11 @@ impl Audio {
             self.block(s, &mut l[off..off + m], &mut r[off..off + m], key);
             off += m;
         }
-        let runs = self.process.as_ref().is_some_and(|p| !p.dead.load(Acquire));
-        let settling = runs && (self.fresh || self.prime > 0 || self.wet < 1.0);
+        let settling = match &self.process {
+            Some(p) if !p.dead.load(Acquire) => self.fresh || self.prime > 0 || self.wet < 1.0,
+            // One may be waiting that [`Self::take_next`] could not take yet.
+            _ => s.next.try_lock().is_none_or(|next| next.is_some()),
+        };
         s.settling.store(settling, Relaxed);
         let c = CLOCK.get();
         if c.end != 0 && self.done_at <= c.last_end {

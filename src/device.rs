@@ -170,7 +170,7 @@ pub trait Processor: Send + Sync {
     fn starting(&self) -> bool {
         false
     }
-    /// Audio thread. The plugin runs, but its first blocks are not back yet, so [`Self::process`] passes
+    /// The plugin runs, or is about to, but its first blocks are not back yet, so [`Self::process`] passes
     /// the input on. A strip that comes in is silent until then.
     fn settling(&self) -> bool {
         false

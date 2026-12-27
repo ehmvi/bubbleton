@@ -451,6 +451,15 @@ struct RtStrip {
     intro_wait: usize,
 }
 
+/// Whether a device that is on does not give its own sound yet.
+fn settling(slots: &[RtSlot]) -> bool {
+    let settling = |d: &RtDevice| d.slot.dev.as_ref().is_some_and(|d| d.is_on() && d.imp.settling());
+    slots.iter().any(|slot| match slot {
+        RtSlot::Dev(d) => settling(d),
+        RtSlot::Rack { enabled, chains } => *enabled && chains.iter().any(|c| c.active && c.devs.iter().any(settling)),
+    })
+}
+
 /// Linear gain of a level of `db`, capped at the control's top `max`. Levels reach the
 /// engine from files, MIDI maps and the UI unchecked, and a huge or non-finite one must not
 /// become an infinite or NaN gain: NaN reads as off.
@@ -477,7 +486,7 @@ fn stereo_gain(vol: f32, pan: f32) -> [f32; 2] {
 impl RtStrip {
     fn new(c: StripCfg, sr: f64, max_block: usize, own: usize, ids: &[u32]) -> RtStrip {
         let device = |dev, sidechain| RtSlot::Dev(RtDevice::new(RackSlot { dev, sidechain }, own, ids));
-        let slots = c
+        let slots: Vec<RtSlot> = c
             .slots
             .into_iter()
             .map(|s| match s {
@@ -504,6 +513,8 @@ impl RtStrip {
             .collect();
         let fader_lin = stereo_gain(c.vol, c.pan);
         let send_lin = c.sends.iter().map(|&db| send_gain(db)).collect();
+        // Its devices may also be there before the engine runs a block of it, or before there is audio.
+        let comes_in = !c.ready || settling(&slots);
         RtStrip {
             id: c.id,
             kind: c.kind,
@@ -539,7 +550,7 @@ impl RtStrip {
             was_active: c.active && c.ready,
             ready: c.ready,
             playing: false,
-            intro: None,
+            intro: comes_in.then_some((0, 0)),
             intro_wait: 0,
         }
     }
@@ -638,7 +649,12 @@ impl RtStrip {
         self.pedal_off = o.pedal_off;
         self.was_active = o.was_active;
         self.playing = o.playing && self.wanted();
-        self.intro = o.intro;
+        // A strip that was off and without its devices may have got them just now.
+        self.intro = if o.ready || self.playing {
+            o.intro
+        } else {
+            o.intro.or(self.intro)
+        };
         // A rebuild can change the MIDI channel too.
         let midi = self.midi;
         self.midi = o.midi;
@@ -707,7 +723,7 @@ impl RtStrip {
             return 1.0;
         };
         // They have to run once to tell.
-        let unheard = ran == 0 || ran < self.intro_wait || self.settling();
+        let unheard = ran == 0 || ran < self.intro_wait || settling(&self.slots);
         if faded == 0 && unheard && ran < self.intro_wait + (sr * INTRO_LIMIT) as usize {
             self.intro = Some((ran + m, 0));
             return 0.0;
@@ -716,17 +732,6 @@ impl RtStrip {
         let gain = faded as f32 / (sr * INTRO_FADE) as f32;
         self.intro = (gain < 1.0).then_some((ran, faded));
         gain.min(1.0)
-    }
-
-    /// Whether a device that is on does not give its own sound yet.
-    fn settling(&self) -> bool {
-        let settling = |d: &RtDevice| d.slot.dev.as_ref().is_some_and(|d| d.is_on() && d.imp.settling());
-        self.slots.iter().any(|slot| match slot {
-            RtSlot::Dev(d) => settling(d),
-            RtSlot::Rack { enabled, chains } => {
-                *enabled && chains.iter().any(|c| c.active && c.devs.iter().any(settling))
-            }
-        })
     }
 
     /// Exact compare with 0, as specified: a strip is processed while anything still sounds.
@@ -3763,6 +3768,38 @@ mod tests {
                 if active { 0.5 } else { 0.0 }
             );
             assert!(o[0][N / 2] > 0.2 && o[0][N / 2] < 0.3);
+        }
+    }
+
+    /// Not even where nothing had to wait for the load: the engine was empty, as after a restart
+    /// of the audio, or the plugins came before the strip that was switched on ran a block.
+    #[test]
+    fn a_strip_never_comes_in_before_its_plugins_answer() {
+        let settling = Arc::new(AtomicBool::new(true));
+        let mut t = track(1);
+        t.slots = vec![Slot::Dev(dev(Settling(settling.clone())))];
+        let mut off = copy(&t);
+        (off.slots, off.active, off.ready) = (vec![Slot::Empty], false, false);
+        let mut waits = copy(&off);
+        waits.active = true;
+        for before in [vec![], vec![off], vec![waits]] {
+            settling.store(true, Ordering::Relaxed);
+            let mut e = engine(Vec::new(), 64);
+            if let [before] = &before[..] {
+                e.install(Engine::build(vec![copy(before), master(2)], SR, 64));
+                if !before.active {
+                    run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+                }
+            }
+            e.install(Engine::build(vec![copy(&t), master(2)], SR, 64));
+            for _ in 0..5 {
+                assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.0; 64]);
+            }
+            settling.store(false, Ordering::Relaxed);
+            for _ in 0..50 {
+                run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+            }
+            assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
         }
     }
 

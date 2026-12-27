@@ -141,6 +141,34 @@ fn wait_health(dev: &DeviceRef, what: &str, ok: impl Fn(&Health) -> bool) {
     }
 }
 
+/// Until the plugin's own sound is there, the device says so: a strip that comes in is silent
+/// until then, and would let the raw input out otherwise. Also while the interface is busy with it.
+#[test]
+fn dry_blocks_are_never_taken_for_the_plugins_sound() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                isolated::poll();
+            }
+        });
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..40 {
+                let dev = rig.load("40");
+                assert!(dev.imp.settling(), "no block ran yet");
+                while dev.imp.settling() {
+                    block(&dev);
+                }
+                let first = block(&dev);
+                assert!(first.iter().all(|x| (x - 0.25).abs() < 1e-6), "{} is dry", first[0]);
+            }
+        }));
+        stop.store(true, Relaxed);
+        ok.unwrap();
+    });
+}
+
 #[test]
 fn an_effect_that_fails_in_audio_passes_its_input_on_and_comes_back() {
     let Some(rig) = Rig::new("Hostile.clap") else { return };
