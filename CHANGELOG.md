@@ -9,6 +9,7 @@ What changed in each version of Bubbleton. The format follows
 ### Fixed
 
 - A busy or slow disk no longer freezes the window while the session is saved.
+- On Linux, a plugin that is slow or hangs no longer freezes the window at an autosave.
 
 ## [0.5.2] - 2026-12-27
 

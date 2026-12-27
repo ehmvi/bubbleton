@@ -37,7 +37,7 @@ has to keep.
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; plugin loader for
+Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; on Linux the reader of plugin states for it; plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
 and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
 plugins' states for undo).
@@ -161,6 +161,16 @@ Shared state between threads:
       quitting waits first of all, so that nothing else it does can end the program meanwhile.
       So `session.tmp` has one writer and an older session never replaces a newer one. When the
       thread cannot start or panics, the UI thread saves;
+    - on Linux a thread of its own reads plugin states for an autosave, so a slow or hung plugin
+      never holds the window. When a plugin reported an edit or its window was closed, it asks
+      those plugins first and then all others, since not every plugin reports its edits. Without
+      any report it asks with a save, or while a plugin window is open, after 5 minutes. A save
+      waits at most 1 s for the plugins that reported an edit, and not for the others; what comes
+      later is saved next.
+      A state goes to the device it was read from, if that is still there. Where the UI thread
+      read the same device meanwhile, that state stays and the plugins are read again. On macOS
+      plugin calls run on the main thread, so all states are read there, as before. Quit, presets
+      and copies read them while the caller waits: all of them, or those of what is copied;
     - the session is saved at quit even while plugins are loading (unloaded devices keep the
       state from the file); built-in device states are copied on every save;
     - `App::shutdown` installs an empty engine and drops every live device, so plugins get
