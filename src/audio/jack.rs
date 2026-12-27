@@ -798,6 +798,24 @@ impl Backend {
         true
     }
 
+    /// Changes the buffer size while audio plays on. False when that takes a restart: a size above
+    /// `max_block`, the server's own size (0), or a server that does not run the size within a
+    /// tenth of a second.
+    pub fn set_block(&mut self, block: usize) -> bool {
+        if block == 0 || block > self.max_block || self.client().set_buffer_size(block as Frames).is_err() {
+            return false;
+        }
+        let t0 = Instant::now();
+        while self.st.frames.load(Ordering::Relaxed) as usize != block {
+            if self.restart_wanted() || t0.elapsed() >= Duration::from_millis(100) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.follow_block();
+        true
+    }
+
     /// Match this exact client against PipeWire before using port serials.
     pub(crate) fn client_name(&self) -> &str {
         self.client().name()

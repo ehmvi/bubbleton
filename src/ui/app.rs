@@ -870,6 +870,30 @@ impl App {
         }
     }
 
+    /// Applies `sess.audio`, which was `before`. Audio plays on when only the buffer size changed,
+    /// to one the devices and the engine are prepared for. An IR capture must not go on across a
+    /// change, and the restart ends it.
+    pub fn apply_audio(&mut self, before: &model::AudioCfg) {
+        #[cfg(target_os = "linux")]
+        {
+            let block = self.sess.audio.block;
+            let same = model::AudioCfg {
+                block,
+                ..before.clone()
+            } == self.sess.audio;
+            if same
+                && !crate::builtin::ircapture::is_capturing()
+                && self.audio.as_mut().is_some_and(|b| b.set_block(block))
+            {
+                self.tell_buffer(false);
+                return;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = before;
+        self.restart_audio();
+    }
+
     /// Reconnects the ticked MIDI inputs; sets "MIDI input unavailable: ..." on errors.
     /// Ticked names saved with stray bytes after a NUL are cleaned first and saved back.
     pub fn reopen_midi(&mut self) {

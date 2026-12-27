@@ -1199,6 +1199,19 @@ impl Processor for Watch {
     }
 }
 
+fn watch() -> DeviceRef {
+    Arc::new(Device {
+        path: "watch".into(),
+        cid: String::new(),
+        name: "Watch".into(),
+        kind: DevKind::Utility,
+        enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
+        invalid: Default::default(),
+        imp: Box::new(Watch::default()),
+    })
+}
+
 /// A client that records Bubbleton's first output while its flag is set. Unlike the Probe it feeds
 /// nothing back, so the graph gives it every sample in the cycle it is made, at any buffer size.
 #[allow(clippy::type_complexity)]
@@ -1249,16 +1262,7 @@ fn i_buffer_size_changes_play_on() {
     // Not the Probe: a loop through it would change its length with the buffer.
     cfg.wasapi_out = "Test Sink".into();
     let mut app = start_app(vec![track("T1", 0), master()], cfg, vec![]);
-    let watch = Arc::new(Device {
-        path: "watch".into(),
-        cid: String::new(),
-        name: "Watch".into(),
-        kind: DevKind::Utility,
-        enabled: AtomicBool::new(true),
-        busy_ns: Default::default(),
-        invalid: Default::default(),
-        imp: Box::new(Watch::default()),
-    });
+    let watch = watch();
     app.chans[1]
         .s
         .plugins
@@ -1321,6 +1325,72 @@ fn i_buffer_size_changes_play_on() {
     );
     assert_eq!(node_serial(), node, "a new client");
     drop(tape);
+    stop_app(app);
+}
+
+/// The user's own change: audio plays on up to the size it started with, and restarts for
+/// anything else.
+#[test]
+#[ignore]
+fn i_own_buffer_change() {
+    guard();
+    let _p = Probe::new();
+    let mut cfg = probe_cfg();
+    cfg.block = 256;
+    cfg.wasapi_out = "Test Sink".into();
+    let mut capture = track("T1", 0);
+    capture.plugins = vec![ir_capture(), util(0.0), ir_capture()];
+    let mut app = start_app(vec![capture, master()], cfg, vec![]);
+    let watch = watch();
+    app.chans[1]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    app.chans[1].live.push(Live::Dev(watch.clone()));
+    app.need_rebuild = true;
+    run(&mut || app.tick(), 300);
+    let prepared = || {
+        let w = watch.imp.as_any().downcast_ref::<Watch>().unwrap();
+        w.prepared.swap(0, Ordering::Relaxed)
+    };
+    // The size running and the size prepared for after the choice, and whether audio restarted.
+    let choose = |app: &mut App, block: usize| {
+        let node = node_serial();
+        let before = app.sess.audio.clone();
+        app.sess.audio.block = block;
+        app.apply_audio(&before);
+        let now = app.audio.as_ref().unwrap().info().block;
+        run(&mut || app.tick(), 200);
+        let b = app.audio.as_ref().unwrap();
+        assert_eq!(b.info().block, now, "known at once");
+        assert!((b.info().latency_ms - 2000.0 * now as f64 / b.info().sr).abs() < 1e-9);
+        assert_eq!(app.sess.audio.block, block, "the chosen size stays");
+        let restarted = node_serial() != node;
+        assert_eq!(prepared() > 0, restarted);
+        (now, b.max_block(), restarted)
+    };
+    prepared();
+    assert_eq!(choose(&mut app, 128), (128, 256, false));
+    assert_eq!(choose(&mut app, 64), (64, 256, false));
+    assert_eq!(choose(&mut app, 256), (256, 256, false));
+    assert_eq!(choose(&mut app, 512), (512, 512, true));
+    assert_eq!(app.status, "");
+
+    // An IR capture ends: it would miss what the change skips.
+    let source = live_dev(&app, 0, 0);
+    source.imp.as_any().downcast_ref::<IrCapture>().unwrap().start_capture();
+    assert_eq!(choose(&mut app, 256), (256, 256, true));
+    assert!(!ircapture::is_capturing());
+
+    // Another program holds the size: ours waits, as after any restart.
+    set_quantum(256);
+    app.status.clear();
+    run(&mut || app.tick(), 200);
+    assert_eq!(choose(&mut app, 128), (256, 256, true));
+    assert_eq!(app.status, "");
+    set_quantum(0);
+    run(&mut || app.tick(), 500);
+    assert_eq!(app.audio.as_ref().unwrap().info().block, 128);
     stop_app(app);
 }
 
