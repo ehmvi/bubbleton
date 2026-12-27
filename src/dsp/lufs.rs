@@ -202,6 +202,22 @@ impl Lufs {
         out
     }
 
+    /// Nothing of the last sound is left in the filters (below -360 dB).
+    pub fn decayed(&self) -> bool {
+        [self.sx1, self.sx2, self.sy1, self.sy2, self.hy1, self.hy2]
+            .iter()
+            .flatten()
+            .all(|v| v.abs() <= 1e-18)
+    }
+
+    /// [`Lufs::process`] for `n` zeros once the filters have [`decayed`](Lufs::decayed), without
+    /// running them. Until then use `process`: `process_silence` splits the tail into other
+    /// chunks, which rounds differently.
+    pub fn process_decayed(&mut self, n: usize) -> Option<f32> {
+        self.zero_state();
+        self.process_silence(n)
+    }
+
     /// Feeds `n` samples of exact silence (e.g. a muted strip). Once the filter tail has decayed
     /// below -360 dB, advances the 100 ms ring without running the biquads.
     pub fn process_silence(&mut self, mut n: usize) -> Option<f32> {
@@ -596,6 +612,38 @@ mod tests {
             }
             let v = last.unwrap();
             assert!(v.is_finite() && v < 40.0, "{v} LUFS at {fs} Hz");
+        }
+    }
+
+    #[test]
+    fn skipping_decayed_filters_keeps_every_reading() {
+        for n in [37, 64, 256, 1000] {
+            let (mut full, mut skip) = (Lufs::new(48000.0), Lufs::new(48000.0));
+            let zeros = vec![0.0; n];
+            let sound: Vec<f32> = (0..n).map(|i| (i as f32 * 0.7).sin() * 0.3).collect();
+            let (mut readings, mut skipped) = (0, 0);
+            // Sound, silence for longer than the 3 s window, sound again.
+            for block in 0..5 * 48000 / n {
+                let quiet = (48000..4 * 48000 + 24000).contains(&(block * n));
+                let x = if quiet { &zeros } else { &sound };
+                let expected = full.process(x, x);
+                let got = if quiet && skip.decayed() {
+                    skipped += n;
+                    skip.process_decayed(n)
+                } else {
+                    skip.process(x, x)
+                };
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "block {block} of {n}"
+                );
+                readings += usize::from(got.is_some());
+            }
+            assert!(
+                readings > 45 && skipped > 2 * 48000,
+                "{readings} readings, {skipped} skipped"
+            );
         }
     }
 }

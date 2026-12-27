@@ -8,9 +8,19 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
-- Editing a mixer with many tracks uses less CPU.
 - A busy or slow disk no longer freezes the window while the session is saved.
 - On Linux, a plugin that is slow or hangs no longer freezes the window at an autosave.
+
+## [0.5.2] - 2026-12-27
+
+### Fixed
+
+- The RL-EQ uses much less CPU in Linear Phase mode, and dragging a band no longer causes CPU peaks
+  that could interrupt the sound at high sample rates.
+- Tracks that play nothing use less CPU.
+- On Linux, scanning plugins no longer makes the sound drop out, and finds them up to four times
+  faster.
+- Editing a mixer with many tracks uses less CPU.
 
 ## [0.5.1] - 2026-12-26
 

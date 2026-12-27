@@ -10,6 +10,8 @@ use std::f64::consts::{FRAC_PI_4, SQRT_2};
 use std::mem::swap;
 
 pub(super) const CHUNK: usize = 32;
+/// Samples per run of the linear-phase convolver.
+const BLOCK: usize = 64;
 pub(super) type Frame = [f64; 2];
 
 #[derive(Default, Clone, Copy)]
@@ -117,6 +119,13 @@ impl Prepared {
         y
     }
 
+    #[cfg(test)]
+    pub(super) fn with_linear(linear: Linear) -> Self {
+        let mut plan = Self::new(Settings::default(), 48000.);
+        plan.linear = Some(linear);
+        plan
+    }
+
     /// Build a complete parameter change for one sample rate.
     pub fn new(mut settings: Settings, sr: f64) -> Self {
         settings.sanitize();
@@ -181,9 +190,9 @@ impl Engine {
         }
     }
 
-    /// Allow a fade to finish before accepting another linear-phase edit.
+    /// Whether to install an edit now. In linear phase, one fade ends before the next starts.
     pub fn ready_for(&self, next: &Prepared) -> bool {
-        next.linear.is_none() || !self.plan.linear.as_ref().is_some_and(Linear::fading)
+        next.linear.is_none() || self.plan.linear.as_ref().is_none_or(Linear::ready)
     }
 
     /// Swap a prepared edit with the current plan. Leave the old storage with the caller.
@@ -324,14 +333,32 @@ impl Engine {
 
     /// Process with an optional stereo detector source.
     pub fn process_with_sidechain(&mut self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
-        for (i, (left, right)) in l.iter_mut().zip(r).enumerate() {
+        let n = l.len().min(r.len());
+        let (l, r) = (&mut l[..n], &mut r[..n]);
+        let mut linear = [[0.; 2]; BLOCK];
+        for i in 0..n {
+            // Linear Phase depends on the input alone, so it can run ahead of the control clock.
+            if i % BLOCK == 0
+                && let Some(lp) = &mut self.plan.linear
+            {
+                let end = n.min(i + BLOCK);
+                for (x, (l, r)) in linear.iter_mut().zip(l[i..end].iter().zip(&r[i..end])) {
+                    *x = [clean(*l) as f64, clean(*r) as f64];
+                }
+                lp.process(&mut linear[..end - i]);
+            }
+            let (left, right) = (&mut l[i], &mut r[i]);
             let sc = sc.and_then(|(l, r)| Some((clean(*l.get(i)?) as f64 + clean(*r.get(i)?) as f64) * 0.5));
             let dry = [clean(*left) as f64, clean(*right) as f64];
             if self.phase == 0 {
                 self.update();
             }
             self.phase = (self.phase + 1) % CHUNK;
-            let input = self.plan.linear.as_mut().map_or(dry, |lp| lp.process(dry));
+            let input = if self.plan.linear.is_some() {
+                linear[i % BLOCK]
+            } else {
+                dry
+            };
             let mut y = self.filter(input, sc);
             if let Some(hq) = &mut self.plan.hq {
                 y = hq.process(&self.plan.settings, y, sc);
