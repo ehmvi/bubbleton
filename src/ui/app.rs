@@ -3042,6 +3042,8 @@ mod tests {
 
     /// While the plugins of a preset load, each strip is silent until it has its own, never dry,
     /// and does not wait for another strip's. One whose plugin fails then plays without it.
+    // On macOS all strips come in together, when the whole load ends (AT_END).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_strip_is_silent_until_its_own_plugins_are_loaded() {
         use crate::device::slow;
@@ -3089,6 +3091,8 @@ mod tests {
     }
 
     /// The same plugin failing on one strip does not let another strip in that still loads it.
+    // On macOS all strips come in together, when the whole load ends (AT_END).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_failure_elsewhere_does_not_end_the_wait() {
         let mut app = default_app();
@@ -3239,6 +3243,8 @@ mod tests {
 
     /// Quitting in the middle of a load: the strips that are there save the state of their
     /// devices, the others the one from the file.
+    // On macOS all strips come in together, when the whole load ends (AT_END).
+    #[cfg(target_os = "linux")]
     #[test]
     fn shutdown_with_some_strips_loaded_keeps_every_state() {
         use crate::device::slow;
