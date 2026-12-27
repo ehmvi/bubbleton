@@ -164,9 +164,16 @@ Shared state between threads:
       the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
-    - VST3 and CLAP share a probe child (`bubbleton --scan-modules`). It is replaced after
-      40 modules, a crash or a 60-second timeout per module. Only successful results are
-      cached. The one-shot `--probe-vst3` command remains available for diagnostics;
+    - VST3 and CLAP modules are probed in children (`bubbleton --scan-modules`), on Linux up to
+      four at once but no more than half the processors, on macOS one. Two modules of one vendor
+      folder, or the CLAP and VST3 of one plugin, are never probed at the same time, and yabridge's
+      Windows plugins take turns, since they share a Wine prefix. A child is replaced after 40
+      modules, a crash or a 60-second timeout per module. A module still at work by then gets back
+      the time others may have taken from it; one that does nothing is given up. What failed next
+      to others, except by timeout, is probed once more alone. Children start by `posix_spawn`,
+      never `fork`, which would stall the audio. Results are merged in folder order, and only
+      successful ones are cached. A scan started during another waits for it. The one-shot
+      `--probe-vst3` command remains available for diagnostics;
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
       read as 0; non-finite samples never reach an output; a gain chunk counts only with a gain
