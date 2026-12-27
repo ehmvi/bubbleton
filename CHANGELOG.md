@@ -12,7 +12,8 @@ What changed in each version of Bubbleton. The format follows
 - On Linux, sound starts as soon as Bubbleton opens. Each track comes in when its own plugins are
   loaded, so one slow plugin no longer holds up the whole mixer.
 - A track is silent while its plugins load, after a preset, an undo or switching it on. Until now
-  it could let the unprocessed microphone through.
+  it could let the unprocessed microphone through. A plugin that takes longer than 10
+  seconds no longer keeps it silent: the track plays without it until it is loaded.
 - Tracks, groups, returns and Main play on without a gap when you switch to a preset that has them
   with the same plugins and settings, and a fader that differs moves there without a click. Plugins
   both presets have are not loaded again.

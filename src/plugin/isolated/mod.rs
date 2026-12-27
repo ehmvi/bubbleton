@@ -43,8 +43,8 @@ pub const HOST_ARG: &str = "--host-plugin";
 const RELOADED: &str = "was reloaded";
 /// How long a plugin may take over one block before its process is ended.
 const FREEZE: Duration = Duration::from_secs(2);
-/// A load slower than this goes on in the background. The session opens, and only the plugin's
-/// strip still waits for it.
+/// A load slower than this goes on in the background. The session opens, and the plugin's strip
+/// plays without it until then.
 const LOAD_PATIENCE: Duration = Duration::from_secs(10);
 /// A load slower than this is given up.
 const LOAD_LIMIT: Duration = Duration::from_secs(120);

@@ -222,8 +222,10 @@ Shared state between threads:
     - A strip that waits is silent like one switched off, never dry: nothing of it reaches the
       Main, a send or a sidechain. A waiting Group, Return or Main holds back what goes
       through it. `StripCfg::ready` tells the engine, `ui::app::awaited` decides.
-    - A plugin that is off, or that failed for good, is not waited for. One that takes longer
-      than the load does (10 s) is, for up to 120 s, and the status line and the strip say so.
+    - A plugin that is off, or that failed for good, is not waited for. Nor is one
+      that takes longer than 10 s to load: in a show a dry strip is better than a silent one, most of
+      all if the plugin sits on the Main. It comes in once it is loaded, for which it has 120 s, and
+      the status line and the strip say so. Its 10 s start when its turn comes (vendors, in 17).
     - A strip that already plays goes on while a device is added to it.
     - It comes in with a 10 ms fade once each of its devices gives its own sound
       (`Processor::settling`), after 1 s at most. Until then they run on silence: a plugin whose first
