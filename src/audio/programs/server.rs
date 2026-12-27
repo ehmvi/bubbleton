@@ -97,9 +97,15 @@ static CORE_EVENTS: pw::CoreEvents = pw::CoreEvents {
     bound_props: None,
 };
 
-unsafe extern "C" fn on_core_error(data: *mut c_void, id: u32, _seq: c_int, _res: c_int, _msg: *const c_char) {
+/// Whether an error on object `id` ends the connection. With ENOENT the server only says that
+/// something we asked for has just gone, which is common while its session manager starts.
+fn ends_connection(id: u32, res: c_int) -> bool {
+    id == 0 && res != -libc::ENOENT
+}
+
+unsafe extern "C" fn on_core_error(data: *mut c_void, id: u32, _seq: c_int, res: c_int, _msg: *const c_char) {
     let sh = unsafe { &*(data as *const Shared) };
-    if id == 0 {
+    if ends_connection(id, res) {
         let mut s = sh.snap.lock();
         s.connected = false;
         s.changes += 1;
@@ -509,5 +515,19 @@ impl Connection {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As pipewire 1.6 sends them: an object gone before we could bind it, and a lost server.
+    #[test]
+    fn an_object_that_is_gone_is_no_lost_server() {
+        assert!(!ends_connection(15, -libc::ENOENT));
+        assert!(!ends_connection(0, -libc::ENOENT));
+        assert!(ends_connection(0, -libc::EPIPE));
+        assert!(ends_connection(0, -libc::EPROTO));
     }
 }

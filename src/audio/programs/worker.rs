@@ -136,6 +136,7 @@ fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Send
     let mut connection = None;
     let mut snap = Snap::default();
     let mut applied = HashSet::new();
+    let mut told = Ports::new();
     loop {
         let mut changed = false;
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -146,6 +147,8 @@ fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Send
                         Command::Client(name, slot) => {
                             jack = name;
                             latest = slot;
+                            // The UI forgot the ports of the client before.
+                            told.clear();
                             changed = true;
                         }
                         Command::Devices(d) => {
@@ -171,7 +174,7 @@ fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Send
             changed = true;
         }
         if !snap.connected {
-            *latest.lock() = Some(View::default());
+            publish(&latest, View::default(), &mut told);
             connection = None;
             applied.clear();
             pending.clear();
@@ -183,7 +186,7 @@ fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Send
                     conn.set_devices(&[]);
                     applied.clear();
                 }
-                *latest.lock() = Some(View::default());
+                publish(&latest, View::default(), &mut told);
             }
             pending.clear();
             continue;
@@ -208,7 +211,7 @@ fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Send
                 }
             }
             applied = live;
-            *latest.lock() = Some(view(&snap, &active, blocked));
+            publish(&latest, view(&snap, &active, blocked), &mut told);
         }
         pending.retain(|_, r| {
             if let Some(msg) = r.poll(conn, &snap, &devices) {
@@ -217,6 +220,20 @@ fn run(mut jack: String, rx: Receiver<Command>, mut latest: Latest, report: Send
             }
             true
         });
+    }
+}
+
+type Ports = HashMap<(u64, Dir), Vec<u32>>;
+
+/// Hands the UI a new view. New ports have to be linked, so they wake a hidden mixer.
+fn publish(latest: &Latest, view: View, told: &mut Ports) {
+    let changed = view.ports != *told;
+    if changed {
+        told.clone_from(&view.ports);
+    }
+    *latest.lock() = Some(view);
+    if changed {
+        crate::shell::wake();
     }
 }
 
@@ -260,6 +277,25 @@ fn view(snap: &Snap, devices: &[Device], blocked: Vec<Dir>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without this a hidden mixer links the devices of its strips up to a second late.
+    #[test]
+    fn new_ports_wake_the_mixer_once() {
+        let latest = Latest::default();
+        let mut told = Ports::new();
+        let with = |serial| View {
+            ports: HashMap::from([((1, Dir::Play), vec![serial, serial + 1])]),
+            ..View::default()
+        };
+        crate::shell::take_wake();
+        publish(&latest, with(5), &mut told);
+        assert!(crate::shell::take_wake());
+        assert_eq!(told, with(5).ports);
+        assert_eq!(latest.lock().take().unwrap().ports, told);
+        publish(&latest, View::default(), &mut told);
+        assert!(told.is_empty() && latest.lock().is_some());
+    }
+
     #[test]
     fn move_messages() {
         let mut r = Request {
