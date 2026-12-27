@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- With Bubbleton in the tray, a track switched on by MIDI gets its effects right away. Until now the
+  unprocessed microphone could be heard for up to a second.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed

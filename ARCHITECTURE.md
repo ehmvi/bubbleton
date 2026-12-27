@@ -132,7 +132,9 @@ Shared state between threads:
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
    to the window manager (it does not hide). The shell spaces frame starts by at least
    16.6 ms. Idle updates run every 33 ms with a window, once a second in the tray, and
-   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately.
+   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately, and so
+   does a MIDI message mapped to a switch, as only the tick loads the devices of a strip that
+   was off.
    The app keeps built-in editor state across eframe runs. Editors hold weak device
    references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).

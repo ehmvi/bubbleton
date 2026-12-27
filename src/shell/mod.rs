@@ -535,6 +535,42 @@ mod tests {
     }
 
     #[test]
+    fn a_mapped_switch_wakes_the_hidden_loop() {
+        use crate::midi;
+        use crate::model::{Map, Target};
+        let sh = midi::Shared::new();
+        let map = |msg, target| Map {
+            msg,
+            target,
+            min: 0.0,
+            max: 1.0,
+        };
+        // No such strip in the engine, as with a device that is not loaded: only the app can act.
+        let switches = [Target::Active(7), Target::Solo(7), Target::DevOn(7, 0)];
+        let notes = switches.iter().zip(0x90..).map(|(&t, note)| map([note, 60], t));
+        sh.set_maps(&notes.collect::<Vec<_>>());
+        midi::spawn(sh.clone(), crate::engine::EngineHandle::new());
+        for status in 0x90..0x93 {
+            *WAKE.0.lock().unwrap() = false;
+            let start = Instant::now();
+            loop {
+                sh.from_audio([status, 60, 100]);
+                let flag = WAKE.0.lock().unwrap();
+                // Pressed again until seen: another test may clear the flag.
+                if *WAKE
+                    .1
+                    .wait_timeout_while(flag, Duration::from_millis(50), |w| !*w)
+                    .unwrap()
+                    .0
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "{status:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn hiding_needs_a_shown_icon() {
         assert!(hide_closes(TrayState::Online));
         assert!(!hide_closes(TrayState::None));
