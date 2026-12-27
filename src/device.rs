@@ -165,8 +165,8 @@ pub trait Processor: Send + Sync {
         let past = || self.past_crash().map(|how| format!("{how} and was started again"));
         self.health().trouble().or_else(past)
     }
-    /// The plugin has yet to load for the first time, and still may. A strip that needs it is
-    /// silent until then.
+    /// The plugin has yet to load for the first time, and still may. A strip that needs it
+    /// plays without it until then.
     fn starting(&self) -> bool {
         false
     }
