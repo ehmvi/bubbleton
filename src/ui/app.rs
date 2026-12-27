@@ -3009,10 +3009,11 @@ mod tests {
         fn state(&self) -> Vec<u8> {
             let r = &self.0;
             let _busy = r.busy.lock();
-            r.reads.fetch_add(1, Ordering::SeqCst);
             if !r.hung.load(Ordering::SeqCst) {
                 r.edited.store(false, Ordering::SeqCst);
                 let value = r.value.load(Ordering::SeqCst);
+                // Counted once the value is taken: a test may change it from then on.
+                r.reads.fetch_add(1, Ordering::SeqCst);
                 if r.slow_us > 0 {
                     std::thread::sleep(Duration::from_micros(r.slow_us));
                 }
@@ -3023,6 +3024,7 @@ mod tests {
                 }
                 return value.to_be_bytes().to_vec();
             }
+            r.reads.fetch_add(1, Ordering::SeqCst);
             r.known.load(Ordering::SeqCst).to_be_bytes().to_vec()
         }
         fn edited(&self) -> bool {
