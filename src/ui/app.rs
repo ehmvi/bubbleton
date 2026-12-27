@@ -123,6 +123,8 @@ pub struct State {
     session_path: Option<std::path::PathBuf>,
     /// What opening the session or the last preset lost, for the status after its load.
     notice: Option<String>,
+    /// Edits the session file does not have yet, except for a new one `App::dirty` still marks.
+    pub(super) unsaved: bool,
     /// Status text of a failed session save, until one works.
     save_error: Option<String>,
     /// The last audio start failed for want of a server: when it was last looked for.
@@ -574,10 +576,10 @@ impl App {
         self.flush_engine();
         // After the flush: a rebuild may have pruned maps of deleted strips.
         self.midi.set_maps(&self.sess.maps);
-        self.core.history.pending |= self.dirty;
+        self.note_edits();
         let since = self.last_save.elapsed();
         if !self.loading
-            && save_due(self.dirty, plugin_edited(), since)
+            && save_due(self.core.unsaved, plugin_edited(), since)
             && (self.core.save_error.is_none() || since >= SAVE_RETRY)
         {
             self.save_session(false);
@@ -923,6 +925,11 @@ impl App {
         }
     }
 
+    /// The mixer has changes the session file does not have yet.
+    pub fn unsaved(&self) -> bool {
+        self.dirty || self.core.unsaved
+    }
+
     /// Saves the session. `force` also collects plugin states first. The states of built-in
     /// devices are always collected: their edits only mark the session dirty, and reading them
     /// needs no plugin call.
@@ -942,6 +949,8 @@ impl App {
     /// Writes the session file from the descriptions as they are (no state collection). After a
     /// failure the changes stay marked as unsaved and the status says so at each try.
     fn write_session(&mut self) {
+        // The file gets the newest edits too, and undo must still hear of them.
+        self.note_edits();
         self.sess.strips = self.chans.iter().map(|c| c.s.clone()).collect();
         let path = self
             .core
@@ -954,14 +963,14 @@ impl App {
         let told = self.core.save_error.take();
         match saved {
             Ok(()) => {
-                self.dirty = false;
+                self.core.unsaved = false;
                 clear_plugin_edited();
                 if told.is_some_and(|t| t == self.status) {
                     self.status.clear();
                 }
             }
             Err(e) => {
-                self.dirty = true;
+                self.core.unsaved = true;
                 self.status = format!("Could not save the session, will try again: {e}");
                 self.core.save_error = Some(self.status.clone());
             }
@@ -2058,7 +2067,7 @@ mod tests {
         assert!(app.midi.from_audio([0xB0, 8, 5]));
         app.midi.from_audio([0xB0, 7, 100]);
         tick_until(&mut app, |a| !a.chans[0].s.active);
-        assert!(app.dirty);
+        assert!(app.unsaved());
         reports(&app);
         assert_eq!(engine_out(&app), 0.0);
         app.midi.from_audio([0x90, 60, 0]);
@@ -2118,12 +2127,12 @@ mod tests {
         assert!(app.sess.maps.is_empty());
         assert!(app.midi.maps.read().is_empty());
         app.last_midi = None;
-        app.dirty = false;
+        (app.dirty, app.core.unsaved) = (false, false);
         let before = app.chans[0].s.clone();
         app.midi.from_audio([0xC1, 0, 0]);
         tick_until(&mut app, |a| a.last_midi.is_some());
         assert_eq!(app.chans[0].s, before);
-        assert!(!app.dirty);
+        assert!(!app.unsaved());
     }
 
     /// A blank app that saves into a fresh temp folder, never into the user's config.
@@ -2482,7 +2491,7 @@ mod tests {
         app.tick();
         let told = "Could not save the session, will try again: ";
         assert!(app.status.starts_with(told), "{}", app.status);
-        assert!(app.dirty && plugin_edited());
+        assert!(app.unsaved() && plugin_edited());
 
         // Not again before its time, whatever else the status says meanwhile.
         app.status = "Other".into();
@@ -2491,13 +2500,13 @@ mod tests {
         assert_eq!(app.status, "Other");
         app.last_save = ago(11);
         app.tick();
-        assert!(app.status.starts_with(told) && app.dirty && plugin_edited());
+        assert!(app.status.starts_with(told) && app.unsaved() && plugin_edited());
 
         std::fs::remove_dir(&block).unwrap();
         app.last_save = ago(11);
         app.tick();
         assert_eq!(app.status, "");
-        assert!(!app.dirty && !plugin_edited());
+        assert!(!app.unsaved() && !plugin_edited());
         let saved = || persist::load_session_from(&dir.join("session.json")).0;
         assert_eq!(saved().strips[0].name, "Kept");
 
@@ -2847,7 +2856,7 @@ mod tests {
         // Session save fills the strips only for writing.
         app.dirty = true;
         app.save_session(false);
-        assert!(!app.dirty && app.sess.strips.is_empty());
+        assert!(!app.unsaved() && app.sess.strips.is_empty());
         let (s, existed) = persist::load_session_from(&crate::paths::session_file());
         assert!(existed);
         assert_eq!(s.strips[0].name, "Voice");
