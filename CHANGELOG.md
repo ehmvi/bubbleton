@@ -13,6 +13,8 @@ What changed in each version of Bubbleton. The format follows
 - On Linux, sessions and presets with slow plugins open faster: up to four plugins load at once.
 - On Linux, sound returns right after the audio server restarts, instead of up to a second or two later,
   and devices that appear later connect at once with Bubbleton in the tray.
+- On Linux, a main input or output that belongs to another audio program is no longer missed when audio
+  restarts, which left the input silent until the next restart.
 
 ## [0.5.2] - 2026-12-27
 
