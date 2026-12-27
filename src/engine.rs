@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SILENCE: f32 = 3.2e-5;
-/// How a strip that waited for its devices comes in, in seconds: they run unheard until each gives
+/// How a strip that waited for its devices comes in, in seconds: they run on silence until each gives
 /// its own sound ([`Processor::settling`]), for this long at most. Then the strip fades in.
 const INTRO_LIMIT: f64 = 1.0;
 const INTRO_FADE: f64 = 0.01;
@@ -169,6 +169,24 @@ impl EngineHandle {
         drop(e);
         drop(old);
         true
+    }
+
+    /// Whether a strip, or one chain (slot, chain) of a rack on it, that was switched off is still
+    /// to fade out. It does so in the next block, through its devices: without them the raw input
+    /// would be heard there.
+    pub fn fades_out(&self, id: u32, chain: Option<(usize, usize)>) -> bool {
+        let engine = self.engine.lock();
+        let Some(s) = engine.b.strips.iter().find(|s| s.id == id) else {
+            return false;
+        };
+        let sounds = s.playing || s.cur != [0.0; 2] || s.cur_send.iter().any(|&g| g != 0.0);
+        let chain_sounds = |(slot, chain)| match s.slots.get::<usize>(slot) {
+            Some(RtSlot::Rack { enabled: true, chains }) => chains
+                .get::<usize>(chain)
+                .is_some_and(|c| c.active || c.prev != [0.0; 2]),
+            _ => false,
+        };
+        sounds && chain.is_none_or(chain_sounds)
     }
 
     /// Parameter sync. Returns false if the strip list does not match the installed one
@@ -444,11 +462,21 @@ struct RtStrip {
     ready: bool,
     /// The strip has been on since it was last switched on.
     playing: bool,
-    /// While a strip that had to wait for its devices comes in: the frames they have run unheard,
-    /// and those of the fade.
-    intro: Option<(usize, usize)>,
+    /// While a strip that had to wait for its devices comes in.
+    intro: Option<Intro>,
     /// Latency of the devices: the silence they start with.
     intro_wait: usize,
+}
+
+/// How far a strip that comes in is, in frames.
+#[derive(Clone, Copy, Default)]
+struct Intro {
+    /// Its devices have run on silence: one that is not settled would pass the raw input to those
+    /// after it, which can hold it back and play it later (a delay, a reverb, a lookahead).
+    waited: usize,
+    /// They have run on its input, unheard for their latency.
+    fed: usize,
+    faded: usize,
 }
 
 /// Whether a device that is on does not give its own sound yet.
@@ -550,7 +578,7 @@ impl RtStrip {
             was_active: c.active && c.ready,
             ready: c.ready,
             playing: false,
-            intro: comes_in.then_some((0, 0)),
+            intro: comes_in.then(Intro::default),
             intro_wait: 0,
         }
     }
@@ -588,6 +616,9 @@ impl RtStrip {
     /// readable by later strips and by earlier strips in the next sub-block.
     fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
+        if self.intro.is_some_and(|i| i.fed == 0 && i.faded == 0) {
+            self.has_signal = false;
+        }
         if alive && self.has_signal {
             // Before the pre-device tap, so that sidechain keys are finite too.
             remove_nonfinite(l);
@@ -599,7 +630,7 @@ impl RtStrip {
         let can_park = limit != u64::MAX;
         let run = alive && (!can_park || active || self.silent_samples < limit);
         // While it comes in, sidechains hear nothing of it either.
-        let heard = run && self.intro.is_none_or(|(_, faded)| faded > 0);
+        let heard = run && self.intro.is_none_or(|i| i.faded > 0);
         // Keep both delay histories advancing even when passing quiet input through dry.
         taps[idx].pre.append(l, r, heard && self.has_signal);
         if run && has_active_slots(&self.slots) {
@@ -715,22 +746,32 @@ impl RtStrip {
         self.playing = self.on();
         if !self.playing {
             if self.wanted() {
-                self.intro = Some((0, 0));
+                self.intro = Some(Intro::default());
             }
             return 0.0;
         }
-        let Some((ran, faded)) = self.intro else {
+        let Some(mut i) = self.intro else {
             return 1.0;
         };
-        // They have to run once to tell.
-        let unheard = ran == 0 || ran < self.intro_wait || settling(&self.slots);
-        if faded == 0 && unheard && ran < self.intro_wait + (sr * INTRO_LIMIT) as usize {
-            self.intro = Some((ran + m, 0));
-            return 0.0;
+        if i.faded == 0 {
+            // They have to run once to tell.
+            let waits = i.waited == 0 || settling(&self.slots);
+            if waits && i.waited < (sr * INTRO_LIMIT) as usize {
+                self.intro = Some(Intro {
+                    waited: i.waited + m,
+                    ..Intro::default()
+                });
+                return 0.0;
+            }
+            if i.fed < self.intro_wait {
+                i.fed += m;
+                self.intro = Some(i);
+                return 0.0;
+            }
         }
-        let faded = faded + m;
-        let gain = faded as f32 / (sr * INTRO_FADE) as f32;
-        self.intro = (gain < 1.0).then_some((ran, faded));
+        i.faded += m;
+        let gain = i.faded as f32 / (sr * INTRO_FADE) as f32;
+        self.intro = (gain < 1.0).then_some(i);
         gain.min(1.0)
     }
 
@@ -3800,6 +3841,46 @@ mod tests {
                 run(&mut e, &[0.5, 0.5], 2, 64, &[]);
             }
             assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
+        }
+    }
+
+    /// Plays its input 256 frames later.
+    struct Later(parking_lot::Mutex<std::collections::VecDeque<f32>>);
+    impl Processor for Later {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, l: &mut [f32], _: &mut [f32]) {
+            let mut past = self.0.lock();
+            for x in l {
+                past.push_back(*x);
+                *x = past.pop_front().unwrap_or(0.0);
+            }
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// A plugin that has not answered yet passes the raw input on, and one after it may play that
+    /// later: its lookahead or tail must not hold any of it when the strip comes in.
+    #[test]
+    fn no_raw_input_is_left_in_a_plugin_after_one_that_settles() {
+        let settling = Arc::new(AtomicBool::new(true));
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Dev(dev(Settling(settling.clone()))),
+            Slot::Dev(dev(Later(parking_lot::Mutex::new(vec![0.0; 256].into())))),
+        ];
+        let mut e = engine(vec![t, master(2)], 64);
+        for _ in 0..20 {
+            assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.0; 64]);
+        }
+        settling.store(false, Ordering::Relaxed);
+        for _ in 0..50 {
+            assert_eq!(run(&mut e, &[0.0, 0.0], 2, 64, &[])[0], [0.0; 64]);
         }
     }
 
