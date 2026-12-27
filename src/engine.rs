@@ -182,11 +182,29 @@ impl EngineHandle {
     /// Whether a strip, or one chain (slot, chain) of a rack on it, that was switched off is still
     /// to fade out. It does so in the next block, through its devices: without them the raw input
     /// would be heard there.
-    pub fn fades_out(&self, id: u32, chain: Option<(usize, usize)>) -> bool {
-        let engine = self.engine.lock();
-        let Some(s) = engine.b.strips.iter().find(|s| s.id == id) else {
+    ///
+    /// `cut` ends the wait for a block that does not come: the server hangs, or the strip rests.
+    /// The strip or chain is silent at once then, also when blocks come again.
+    pub fn fades_out(&self, id: u32, chain: Option<(usize, usize)>, cut: bool) -> bool {
+        let mut engine = self.engine.lock();
+        let Some(s) = engine.b.strips.iter_mut().find(|s| s.id == id) else {
             return false;
         };
+        if cut {
+            match chain {
+                None => {
+                    s.cur = [0.0; 2];
+                    s.cur_send.fill(0.0);
+                }
+                Some((slot, chain)) => {
+                    if let Some(RtSlot::Rack { chains, .. }) = s.slots.get_mut(slot)
+                        && let Some(c) = chains.get_mut(chain)
+                    {
+                        c.prev = [0.0; 2];
+                    }
+                }
+            }
+        }
         // One that is still on here may play its first block before it hears that it is off.
         let sounds = s.playing || s.alive();
         let chain_sounds = |(slot, chain)| match s.slots.get::<usize>(slot) {
@@ -4114,10 +4132,10 @@ mod tests {
         let h = EngineHandle::new();
         let mut cfgs = vec![track(1), master(2)];
         h.rebuild(copies(&cfgs), SR, 64);
-        assert!(h.fades_out(1, None));
+        assert!(h.fades_out(1, None, false));
         cfgs[0].active = false;
         assert!(h.sync(&cfgs));
-        assert!(!h.fades_out(1, None));
+        assert!(!h.fades_out(1, None, false));
     }
 
     /// A waiting Group, Return or Master holds back what goes through it, and only that.
