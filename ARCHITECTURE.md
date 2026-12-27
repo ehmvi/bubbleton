@@ -25,6 +25,7 @@ has to keep.
 | `plugin::vst3`, `vst3_host` | VST3 hosting |
 | `plugin::clap`, `clap_abi`, `clap_host` | CLAP 1.2 devices, C interface and host callbacks |
 | `plugin::scan` | plugin scan and cache |
+| `plugin::pool` | loads several plugins at once |
 | `plugin::isolated` | Linux: each plugin in a process of its own, behind the `Processor` trait. `shared` is the memory and the messages, `child` the plugin's process, `rt` the audio thread's side |
 | `shell::*` | single instance, `--tray`, tray icon, show/hide loop, autostart, icon |
 | `ui::*` | everything drawn, and the application state `ui::App` |
@@ -34,11 +35,11 @@ has to keep.
 | `ui::eq` | RL-EQ tile and editor window: graph, band bar and box, numeric fields, top and bottom bars, the editor's own undo |
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
 | `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
-| `ui::history` | undo and redo: whole-mixer snapshots, checkpoints after each gesture, restore around running devices (matched by runtime device uid) |
+| `ui::history` | undo and redo: whole-mixer snapshots, one checkpoint after each gesture, restore around running devices (matched by runtime device uid) |
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (plugin loader for
+Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; on Linux the reader of plugin states for it; plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
 and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
 plugins' states for undo).
@@ -53,12 +54,17 @@ Shared state between threads:
   an edit only commits the settings and the latency, so a drag frame never waits for a
   Linear Phase build. The audio thread tries to swap the newest plan at a block boundary,
   leaving old buffers for the builder to drop.
-  Both sides of the linear-phase crossfade read the same input history. The UI computes
+  A new linear-phase kernel first builds its FFT blocks, spread over 128 samples, while the
+  old one plays on; its crossfade starts 128 to 255 samples after the pickup, during a drag
+  right as the last one ends, and the audio latency does not change. Both sides of the crossfade read the same input history. The UI computes
   spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
 - `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet
   frames at both ends of the chain before the fader. After 30 seconds it skips the chain
   and feeds zeros to the sidechain histories. Audio, MIDI events, held notes and
   `Processor::is_busy` (learning or capturing) keep the chain running.
+  A strip whose audio is exactly zero at the input or after its chain, parked or not, also skips
+  the fader, the K-weighting filters (once their tail is gone) and summing. The result is the same
+  to the last bit: `RtStrip::zeros` tells the next bus that zeros were left out of its sum.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
 
@@ -152,6 +158,22 @@ Shared state between threads:
 14. **Safety and robustness**:
     - an unreadable or unparsable `session.json` is kept as `session.json.bad`; all files are
       written through a temporary file, `sync_all` and a rename;
+    - an autosave writes a copy of the session on a thread of its own, so a slow disk never holds
+      the window. There is one at a time, and the next takes the mixer as it is once that one has
+      ended. Saves the caller relies on (quit, after a panic) wait for it, then write themselves;
+      quitting waits first of all, so that nothing else it does can end the program meanwhile.
+      So `session.tmp` has one writer and an older session never replaces a newer one. When the
+      thread cannot start or panics, the UI thread saves;
+    - on Linux a thread of its own reads plugin states for an autosave, so a slow or hung plugin
+      never holds the window. When a plugin reported an edit or its window was closed, it asks
+      those plugins first and then all others, since not every plugin reports its edits. Without
+      any report it asks with a save, or while a plugin window is open, after 5 minutes. A save
+      waits at most 1 s for the plugins that reported an edit, and not for the others; what comes
+      later is saved next.
+      A state goes to the device it was read from, if that is still there. Where the UI thread
+      read the same device meanwhile, that state stays and the plugins are read again. On macOS
+      plugin calls run on the main thread, so all states are read there, as before. Quit, presets
+      and copies read them while the caller waits: all of them, or those of what is copied;
     - the session is saved at quit even while plugins are loading (unloaded devices keep the
       state from the file); built-in device states are copied on every save;
     - `App::shutdown` installs an empty engine and drops every live device, so plugins get
@@ -161,9 +183,16 @@ Shared state between threads:
       the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
-    - VST3 and CLAP share a probe child (`bubbleton --scan-modules`). It is replaced after
-      40 modules, a crash or a 60-second timeout per module. Only successful results are
-      cached. The one-shot `--probe-vst3` command remains available for diagnostics;
+    - VST3 and CLAP modules are probed in children (`bubbleton --scan-modules`), on Linux up to
+      four at once but no more than half the processors, on macOS one. Two modules of one vendor
+      folder, or the CLAP and VST3 of one plugin, are never probed at the same time, and yabridge's
+      Windows plugins take turns, since they share a Wine prefix. A child is replaced after 40
+      modules, a crash or a 60-second timeout per module. A module still at work by then gets back
+      the time others may have taken from it; one that does nothing is given up. What failed next
+      to others, except by timeout, is probed once more alone. Children start by `posix_spawn`,
+      never `fork`, which would stall the audio. Results are merged in folder order, and only
+      successful ones are cached. A scan started during another waits for it. The one-shot
+      `--probe-vst3` command remains available for diagnostics;
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
       read as 0; non-finite samples never reach an output; a gain chunk counts only with a gain
@@ -212,6 +241,13 @@ Shared state between threads:
       and the audio thread would pay for it.
     - Not covered: damage outside the process (the X server, the GPU driver, files) and
       plugins whose instances share data inside one process.
+    - Up to four plugins load at once (session, preset, undo, paste, racks), one less than there
+      are processors. One that takes longer than a second no longer counts, so a hung plugin does
+      not hold up the others. Without isolation, plugins load one after another.
+    - Plugins that may share licence or settings files take turns: those of one vendor, and all
+      Windows plugins behind yabridge, which share a Wine prefix. The vendor is the folder, the
+      CLAP id or the VST3 `moduleinfo.json`. A plugin without any of these takes turns with every
+      other native plugin, but not for longer than 3 s.
     - Library tests load plugins in the test process. `tests/isolation.rs` covers this module.
 18. **Version**: Bubbleton has its own version number (`Cargo.toml`), stored in
     `Session::seen_version`. On startup with an existing session, the "What's new" window shows

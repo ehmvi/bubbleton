@@ -30,8 +30,8 @@ pub(super) fn copy(app: &mut App, cut: bool) {
     if selection.is_none() && (cut || app.devsel.is_some()) {
         return;
     }
-    app.sync_plugin_states();
     let (contents, label) = if let Some(b) = selection {
+        app.sync_states_of(b.first.strip, b.roots());
         let Some(devices) = b.devices(app) else { return };
         let mut devices = devices.to_vec();
         reset_ids(&mut devices);
@@ -42,6 +42,7 @@ pub(super) fn copy(app: &mut App, cut: bool) {
         };
         (Contents::Devices(devices), label)
     } else {
+        sync_selected(app);
         let mut strips: Vec<_> = selected_roots(app)
             .into_iter()
             .flat_map(|i| &app.chans[i..block_end(&app.chans, i)])
@@ -177,8 +178,18 @@ fn insert_strips(app: &mut App, mut strips: Vec<Strip>, at: usize, parent: u32, 
     app.touch_structure();
 }
 
+/// Reads the plugin states of the selected tracks only: another one that hangs is no reason to
+/// wait.
+fn sync_selected(app: &mut App) {
+    for r in selected_roots(app) {
+        for i in r..block_end(&app.chans, r) {
+            app.sync_states_of(i, 0..usize::MAX);
+        }
+    }
+}
+
 pub(super) fn duplicate_selected(app: &mut App) {
-    app.sync_plugin_states();
+    sync_selected(app);
     let mut failed = Vec::new();
     for &r in selected_roots(app).iter().rev() {
         let end = block_end(&app.chans, r);

@@ -42,7 +42,8 @@ static COUNTER: Counter = Counter;
 fn no_allocation_or_free_in_process_or_pickup() {
     let eq = Eq::new();
     let mut s = Settings {
-        resolution: 0,
+        // Long enough for all three FFT stages.
+        resolution: 3,
         ..Settings::default()
     };
     for shape in Shape::ALL {
