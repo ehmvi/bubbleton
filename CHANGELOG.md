@@ -10,6 +10,11 @@ What changed in each version of Bubbleton. The format follows
 
 - On Linux, choosing another buffer size interrupts the sound for a shorter time.
 
+### Fixed
+
+- With Bubbleton in the tray, a track switched on by MIDI gets its effects right away. Until now the
+  unprocessed microphone could be heard for up to a second.
+
 ## [0.5.3] - 2026-12-27
 
 ### Fixed
