@@ -220,6 +220,8 @@ struct Shared {
     health: Mutex<Health>,
     /// The plugin loaded once, or it was given up. Until then its strip is silent.
     settled: AtomicBool,
+    /// [`Processor::settling`].
+    settling: AtomicBool,
     /// How the plugin ended before its last restart, until the status told it.
     ended: Mutex<Option<String>>,
     /// The same, until the user dismisses the warning.
@@ -266,6 +268,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         retired: Mutex::new(None),
         health: Mutex::new(Health::Loading),
         settled: AtomicBool::new(false),
+        settling: AtomicBool::new(false),
         ended: Mutex::new(None),
         past_crash: Mutex::new(None),
         restarts: AtomicU32::new(1),
@@ -644,6 +647,10 @@ impl Processor for Isolated {
 
     fn starting(&self) -> bool {
         !self.0.settled.load(Acquire)
+    }
+
+    fn settling(&self) -> bool {
+        self.0.settling.load(Relaxed)
     }
 
     fn take_restart(&self) -> Option<String> {

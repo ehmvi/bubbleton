@@ -224,7 +224,10 @@ Shared state between threads:
     - A plugin that is off, or that failed for good, is not waited for. One that takes longer
       than the load does (10 s) is, for up to 120 s, and the status line and the strip say so.
     - A strip that already plays goes on while a device is added to it.
-    - It comes in after its latency and 20 ms or more of running unheard, with a 10 ms fade.
+    - It comes in with a 10 ms fade once each of its devices gives its own sound
+      (`Processor::settling`), after 1 s at most. Until then they run unheard.
+    - The audio thread never waits for the first block of a new plugin, which is often late: that
+      would cost the strips that already play their block.
 
 ## 3. Rules for changes
 

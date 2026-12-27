@@ -170,6 +170,11 @@ pub trait Processor: Send + Sync {
     fn starting(&self) -> bool {
         false
     }
+    /// Audio thread. The plugin runs, but its first blocks are not back yet, so [`Self::process`] passes
+    /// the input on. A strip that comes in is silent until then.
+    fn settling(&self) -> bool {
+        false
+    }
     /// Starts a plugin again that crashed or does not answer, with its last known state.
     fn reload(&self) {}
     /// For built-in panels that need access beyond the parameter list.

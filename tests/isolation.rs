@@ -109,6 +109,18 @@ fn play_until(dev: &DeviceRef, level: f32) -> Vec<f32> {
     }
 }
 
+/// Plays until the plugin's own sound is there. The first block is not waited for.
+fn settle(dev: &DeviceRef) {
+    let end = Instant::now() + Duration::from_secs(20);
+    block(dev);
+    assert!(dev.imp.settling());
+    while dev.imp.settling() {
+        assert!(Instant::now() < end, "never settled");
+        std::thread::sleep(Duration::from_millis(1));
+        block(dev);
+    }
+}
+
 /// The output moves between two levels in no less than about 5 ms, and never leaves them.
 fn assert_no_click(from: f32, sound: &[f32], low: f32, high: f32) {
     let mut last = from;
@@ -276,6 +288,7 @@ fn a_dead_instrument_is_silent() {
     };
     let dev = rig.load("");
     assert!(dev.imp.is_instrument());
+    settle(&dev);
     assert!(block(&dev).iter().any(|&x| x > 0.4));
     rig.fail(PROCESS, ARMED | SEGV);
     let end = play_until(&dev, 0.0);
@@ -343,6 +356,7 @@ fn a_crash_while_loading_still_gives_a_device() {
         "a strip must not wait for a plugin that was given up"
     );
     assert_eq!(play_until(&dev, 1.0).last(), Some(&1.0));
+    assert!(!dev.imp.settling(), "a strip must not wait for a dead plugin");
     rig.fail(0, 0);
     dev.imp.reload();
     play_until(&dev, 0.25);

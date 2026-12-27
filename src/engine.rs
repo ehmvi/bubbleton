@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SILENCE: f32 = 3.2e-5;
-/// How a strip that waited for its devices comes in, in seconds: they run unheard, then it fades.
-const INTRO_WAIT: f64 = 0.02;
+/// How a strip that waited for its devices comes in, in seconds: they run unheard until each gives
+/// its own sound ([`Processor::settling`]), for this long at most. Then the strip fades in.
+const INTRO_LIMIT: f64 = 1.0;
 const INTRO_FADE: f64 = 0.01;
 
 fn park_limit(sr: f64, enabled: bool) -> u64 {
@@ -443,10 +444,10 @@ struct RtStrip {
     ready: bool,
     /// The strip has been on since it was last switched on.
     playing: bool,
-    /// Frames since a strip that had to wait for its devices became ready, while it comes in.
-    intro: Option<usize>,
-    /// Frames its devices run unheard first: the silence their latency starts with, and a few
-    /// blocks for plugins to answer the first ones, which are often late.
+    /// While a strip that had to wait for its devices comes in: the frames they have run unheard,
+    /// and those of the fade.
+    intro: Option<(usize, usize)>,
+    /// Latency of the devices: the silence they start with.
     intro_wait: usize,
 }
 
@@ -586,8 +587,10 @@ impl RtStrip {
         // echo in that block starts a fresh interval. Any new activity wakes us immediately.
         let can_park = limit != u64::MAX;
         let run = alive && (!can_park || active || self.silent_samples < limit);
+        // While it comes in, sidechains hear nothing of it either.
+        let heard = run && self.intro.is_none_or(|(_, faded)| faded > 0);
         // Keep both delay histories advancing even when passing quiet input through dry.
-        taps[idx].pre.append(l, r, run && self.has_signal);
+        taps[idx].pre.append(l, r, heard && self.has_signal);
         if run && has_active_slots(&self.slots) {
             if !self.has_signal {
                 l.fill(0.0);
@@ -597,7 +600,7 @@ impl RtStrip {
             self.has_signal = true;
             active = active || above_silence(l, r);
         }
-        taps[idx].post.append(l, r, run && self.has_signal);
+        taps[idx].post.append(l, r, heard && self.has_signal);
         self.silent_samples = if active || !alive {
             0
         } else if run {
@@ -696,15 +699,34 @@ impl RtStrip {
         self.playing = self.on();
         if !self.playing {
             if self.wanted() {
-                self.intro = Some(0);
+                self.intro = Some((0, 0));
             }
             return 0.0;
         }
-        let Some(at) = self.intro else { return 1.0 };
-        let at = at + m;
-        let gain = at.saturating_sub(self.intro_wait) as f32 / (sr * INTRO_FADE) as f32;
-        self.intro = (gain < 1.0).then_some(at);
+        let Some((ran, faded)) = self.intro else {
+            return 1.0;
+        };
+        // They have to run once to tell.
+        let unheard = ran == 0 || ran < self.intro_wait || self.settling();
+        if faded == 0 && unheard && ran < self.intro_wait + (sr * INTRO_LIMIT) as usize {
+            self.intro = Some((ran + m, 0));
+            return 0.0;
+        }
+        let faded = faded + m;
+        let gain = faded as f32 / (sr * INTRO_FADE) as f32;
+        self.intro = (gain < 1.0).then_some((ran, faded));
         gain.min(1.0)
+    }
+
+    /// Whether a device that is on does not give its own sound yet.
+    fn settling(&self) -> bool {
+        let settling = |d: &RtDevice| d.slot.dev.as_ref().is_some_and(|d| d.is_on() && d.imp.settling());
+        self.slots.iter().any(|slot| match slot {
+            RtSlot::Dev(d) => settling(d),
+            RtSlot::Rack { enabled, chains } => {
+                *enabled && chains.iter().any(|c| c.active && c.devs.iter().any(settling))
+            }
+        })
     }
 
     /// Exact compare with 0, as specified: a strip is processed while anything still sounds.
@@ -1446,8 +1468,7 @@ impl Built {
     fn route_sidechains(&mut self) {
         let totals: Vec<_> = self.strips.iter_mut().map(|s| s.walk_devices(|_, _| {})).collect();
         for (s, latency) in self.strips.iter_mut().zip(&totals) {
-            let wait = (self.sr * INTRO_WAIT) as usize + 2 * self.max_block;
-            s.intro_wait = wait + latency.min(&(self.sr as usize));
+            s.intro_wait = *latency.min(&(self.sr as usize));
         }
         let mut dependencies = vec![Vec::new(); self.strips.len()];
         let cap = (2.0 * self.sr) as usize;
@@ -1904,6 +1925,23 @@ mod tests {
             Vec::new()
         }
         fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Passes sound on, as a plugin whose first blocks are not back while it is true.
+    struct Settling(Arc<AtomicBool>);
+    impl Processor for Settling {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn settling(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -3643,17 +3681,19 @@ mod tests {
     }
 
     /// A strip that waits for its devices gives nothing to anyone: not to the Main, a send
-    /// before or after its fader, or a sidechain. Then it comes in without a jump, after the
-    /// silence of its latency.
+    /// before or after its fader, or a sidechain. Then it comes in without a jump, once each of
+    /// its devices gives its own sound.
     #[test]
     fn a_strip_that_is_not_ready_is_silent_everywhere_and_then_fades_in() {
         const N: usize = 64;
         let late = gain(1.0);
+        let settling = Arc::new(AtomicBool::new(true));
+        let plugin = dev(Settling(settling.clone()));
         let build = |ready: bool| {
             let mut t = track(1);
             t.ready = ready;
             t.sends = vec![0.0, 0.0];
-            t.slots = vec![Slot::Empty, Slot::Dev(late.clone())];
+            t.slots = vec![Slot::Empty, Slot::Dev(late.clone()), Slot::Dev(plugin.clone())];
             let mut key = track(2);
             key.input = Input::None;
             key.slots = vec![listen(1)];
@@ -3678,6 +3718,12 @@ mod tests {
         assert_eq!(calls(&late), 0);
         // Ready through a rebuild, as when its devices arrive.
         e.install(Engine::build(build(true), SR, N));
+        for _ in 0..50 {
+            let o = run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            assert!(o.iter().flatten().all(|&v| v == 0.0));
+        }
+        assert_ne!(calls(&late), 0);
+        settling.store(false, Ordering::Relaxed);
         let mut heard = vec![Vec::new(); 8];
         for _ in 0..50 {
             for (all, o) in heard.iter_mut().zip(run(&mut e, &[0.5, 0.5], 8, N, &[])) {
@@ -3687,13 +3733,24 @@ mod tests {
         for out in [0, 2, 4] {
             let x = &heard[out];
             assert_eq!(x.last(), Some(&0.5), "output {out}");
-            // The devices ran unheard for 20 ms first, then the fade takes 10 ms. After the
-            // fader it is both in the send and in what is sent, so it is steeper there.
-            assert!(x[..960].iter().all(|&v| v == 0.0));
+            // The fade takes 10 ms. After the fader it is both in the send and in what is sent,
+            // so it is steeper there.
             assert!(
                 x.windows(2).all(|w| (0.0..0.0022).contains(&(w[1] - w[0]))),
                 "a jump on output {out}"
             );
+        }
+        // A plugin that never gets a block back in time does not keep the strip silent for ever.
+        settling.store(true, Ordering::Relaxed);
+        for ready in [false, true] {
+            e.install(Engine::build(Vec::new(), SR, N));
+            e.install(Engine::build(build(false), SR, N));
+            run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            e.install(Engine::build(build(ready), SR, N));
+            for _ in 0..(1.1 * SR) as usize / N {
+                run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            }
+            assert_eq!(run(&mut e, &[0.5, 0.5], 8, N, &[])[0][0], if ready { 0.5 } else { 0.0 });
         }
         // Switched off and on again it is back within a block, as ever.
         for active in [false, true] {
