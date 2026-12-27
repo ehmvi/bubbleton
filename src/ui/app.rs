@@ -682,7 +682,7 @@ impl App {
     }
 
     /// Tells which strip is silent because a slow plugin still loads, and takes that back once
-    /// none is. Only the end of a load brings up `new` news.
+    /// none is. Only the end of a load, or of an audio error, brings up `new` news.
     fn tell_waiting(&mut self, new: bool) {
         let shown = self.core.waiting.take().is_some_and(|s| s == self.status);
         if shown {
@@ -910,10 +910,7 @@ impl App {
         match Backend::start(&self.sess.audio, self.engine.clone(), self.midi.clone()) {
             Ok(b) => {
                 self.core.no_server = None;
-                // An error from an earlier failed start no longer holds.
-                if self.status.starts_with(AUDIO_ERROR) {
-                    self.status.clear();
-                }
+                self.clear_audio_error();
                 let (sr, block) = (b.info().sr, b.max_block());
                 #[cfg(target_os = "linux")]
                 self.core.programs.restart(b.client_name());
@@ -932,6 +929,17 @@ impl App {
                 self.core.no_server = (e == crate::audio::NO_SERVER || e == "No output device").then(Instant::now);
                 self.status = format!("{AUDIO_ERROR}{e}");
                 self.rebuild_engine();
+            }
+        }
+    }
+
+    /// Audio runs: an error from an earlier failed start no longer holds. It may have covered why
+    /// a strip is still silent.
+    fn clear_audio_error(&mut self) {
+        if self.status.starts_with(AUDIO_ERROR) {
+            self.status.clear();
+            if !self.loading {
+                self.tell_waiting(true);
             }
         }
     }
@@ -3216,6 +3224,10 @@ mod tests {
             format!("{} is silent until Slow is loaded", app.chans[0].s.name)
         );
         assert_eq!(play(&app), (0.0, 0.0));
+        // An audio server that went and came back meanwhile must not leave the silence unexplained.
+        let told = std::mem::replace(&mut app.status, format!("{AUDIO_ERROR}gone"));
+        app.clear_audio_error();
+        assert_eq!(app.status, told);
         app.chans[0].s.plugins[0].enabled = false;
         assert!(play(&app).1 > 0.3, "switched off by the user");
         app.chans[0].s.plugins[0].enabled = true;
