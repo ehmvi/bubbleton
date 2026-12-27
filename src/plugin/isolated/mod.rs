@@ -225,6 +225,11 @@ struct Shared {
     restarts: AtomicU32,
     /// The last call to the plugin was not answered.
     mute: AtomicBool,
+    /// The plugin may have settings that no read of its state has seen.
+    edited: AtomicBool,
+    /// Held while the state is read or set: `want` never goes back to an older one, and a read
+    /// that waits for another has all its time once that one has ended.
+    stating: Mutex<()>,
     /// The device was dropped.
     closed: AtomicBool,
     /// Blocks bypassed because the plugin was late.
@@ -266,6 +271,8 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         past_crash: Mutex::new(None),
         restarts: AtomicU32::new(1),
         mute: AtomicBool::new(false),
+        edited: AtomicBool::new(false),
+        stating: Mutex::new(()),
         closed: AtomicBool::new(false),
         late: AtomicU32::new(0),
         latency: AtomicUsize::new(0),
@@ -476,10 +483,18 @@ impl Shared {
         }
     }
 
+    fn set_edited(&self) {
+        self.edited.store(true, Release);
+        super::clap::PLUGIN_EDITED.store(true, Release);
+    }
+
     /// Copies what the plugin's process published. True when the latency changed.
     fn take_flags(&self, process: &Process) -> bool {
-        self.editor_open
-            .store(process.map.editor_open.load(Relaxed) != 0, Relaxed);
+        let open = process.map.editor_open.load(Relaxed) != 0;
+        if self.editor_open.swap(open, Relaxed) && !open {
+            // Not every plugin tells of what was changed in its window.
+            self.set_edited();
+        }
         let latency = (process.map.latency.load(Relaxed) as usize).min(MAX_LATENCY);
         self.sidechain
             .store(process.map.has_sidechain.load(Relaxed) != 0, Relaxed);
@@ -503,10 +518,17 @@ pub fn poll() -> bool {
                 super::clap::LATENCY_CHANGED.store(true, Release);
             }
             if p.map.edited.swap(0, Acquire) != 0 {
-                super::clap::PLUGIN_EDITED.store(true, Release);
+                d.set_edited();
             }
-            if d.mute.load(Relaxed) && p.caught_up() {
+            // Not during a read, which may still have to put its edit back.
+            if d.mute.load(Relaxed)
+                && let Some(_idle) = d.stating.try_lock()
+                && p.caught_up()
+            {
                 d.set_mute(false);
+                if d.edited.load(Acquire) {
+                    d.set_edited();
+                }
             }
         }
         true
@@ -589,14 +611,25 @@ impl Processor for Isolated {
 
     /// The last known state when the plugin cannot answer.
     fn state(&self) -> Vec<u8> {
+        let _one = self.0.stating.lock();
+        // Before the read: an edit made during it needs another.
+        let edited = self.0.edited.swap(false, AcqRel);
         if let Some(bytes) = self.0.call(op::STATE, &[]) {
             self.0.want.lock().desc.state = crate::model::hex_encode(&bytes);
             return bytes;
         }
+        if edited {
+            self.0.edited.store(true, Release);
+        }
         crate::model::hex_decode(&self.0.want.lock().desc.state)
     }
 
+    fn edited(&self) -> bool {
+        self.0.edited.load(Acquire) && !self.0.mute.load(Relaxed)
+    }
+
     fn set_state(&self, bytes: &[u8]) {
+        let _one = self.0.stating.lock();
         self.0.want.lock().desc.state = crate::model::hex_encode(bytes);
         self.0.call(op::SET_STATE, bytes);
     }
@@ -895,4 +928,44 @@ fn start_process() -> std::io::Result<Arc<Process>> {
         sent: AtomicU32::new(0),
         sent_at: AtomicU64::new(0),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was changed in a plugin's window is read once it closes, whether or not the plugin
+    /// tells of it.
+    #[test]
+    fn closing_the_window_counts_as_an_edit() {
+        // There is no program to start in a unit test: the device has no process, and gets one
+        // that never ran.
+        let desc = PluginDesc::builtin("/missing/fx.clap", "Fx");
+        let dev = load(&desc, DevKind::Clap, 48000.0, 256).unwrap();
+        let shared = &dev.imp.as_any().downcast_ref::<Isolated>().unwrap().0;
+        let (map, memory) = Map::create().unwrap();
+        let process = Arc::new(Process {
+            pid: 0,
+            map,
+            socket: UnixStream::pair().unwrap().0,
+            writing: Mutex::new(()),
+            calls: Mutex::default(),
+            loaded: AtomicBool::new(true),
+            pidfd: memory,
+            dead: AtomicBool::new(true),
+            end: Mutex::default(),
+            // It is never signalled.
+            gone: AtomicBool::new(true),
+            sent: AtomicU32::new(0),
+            sent_at: AtomicU64::new(0),
+        });
+        *shared.process.lock() = Some(Arc::clone(&process));
+        for (open, edited) in [(0, false), (1, false), (1, false), (0, true)] {
+            process.map.editor_open.store(open, Relaxed);
+            poll();
+            assert_eq!((dev.imp.editor_open(), dev.imp.edited()), (open != 0, edited));
+        }
+        dev.imp.state();
+        *shared.process.lock() = None;
+    }
 }
