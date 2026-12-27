@@ -1430,6 +1430,12 @@ impl App {
                 })
             }
         };
+        let work = move || {
+            let result = work();
+            // Hidden in the tray, the loop would look only at its next 50 ms tick.
+            crate::shell::wake();
+            result
+        };
         match std::thread::Builder::new().name("plugin loader".into()).spawn(work) {
             Ok(handle) => {
                 self.core.loader = Some(Loader {
