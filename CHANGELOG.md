@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, a plugin that crashes or freezes again after running well for 10 minutes is started again.
+  Until now it was only started again once, and a crash hours later left it bypassed.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed

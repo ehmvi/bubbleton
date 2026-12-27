@@ -196,7 +196,9 @@ Shared state between threads:
       or once the process is dead, an effect passes its input on, delayed by its latency, and an
       instrument is silent. Every change is faded over 5 ms.
     - A plugin that ended, or held a block for 2 s, is started again once with its last known
-      state. After a second failure it stays bypassed until Reload.
+      state. If it fails again it stays bypassed until Reload, unless it ran for 10 minutes before
+      (`GOOD_RUN`): then it is started again as after a first failure. So a plugin that keeps
+      failing costs at most one start in 10 minutes. The time is only looked at when it fails.
     - A plugin whose main thread hangs keeps its sound. Calls to it wait 3 s once, then its last
       known state is used.
     - Processes start through `posix_spawn`. `fork` would make the mixer's pages copy on write,

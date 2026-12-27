@@ -9,7 +9,7 @@
 //! block does not come back in time the device passes its input on, delayed by the plugin's
 //! latency so that nothing jumps; an instrument falls silent. A plugin that died, or did not
 //! finish a block within [`FREEZE`], is started again once with its last known state. If it
-//! fails again it stays bypassed until [`Processor::reload`].
+//! fails again within [`GOOD_RUN`] it stays bypassed until [`Processor::reload`].
 //!
 //! Threads: one watcher starts every process (a process ends with the thread that started it,
 //! `PR_SET_PDEATHSIG`), notices deaths and ends frozen ones. Restarts run on short-lived threads.
@@ -53,6 +53,10 @@ const CALL_LIMIT: Duration = Duration::from_secs(3);
 const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 /// How long a crashed process may take to write its core dump.
 const DUMP_LIMIT: Duration = Duration::from_secs(20);
+/// A plugin that failed after running this long is started again, however often it failed before.
+/// Far longer than any load ([`LOAD_LIMIT`]), so one that keeps failing sooner is given up, and one
+/// that fails now and then costs at most one start in this time.
+const GOOD_RUN: Duration = Duration::from_secs(600);
 /// Longest plugin latency believed, over 5 s at 192 kHz.
 const MAX_LATENCY: usize = 1 << 20;
 
@@ -221,8 +225,11 @@ struct Shared {
     ended: Mutex<Option<String>>,
     /// The same, until the user dismisses the warning.
     past_crash: Mutex<Option<String>>,
-    /// Automatic restarts left. A reload by the user allows one again.
+    /// Automatic restarts left. A reload by the user allows one again, and so does a failure after
+    /// a [`GOOD_RUN`], which uses it up at once.
     restarts: AtomicU32,
+    /// Since when the plugin has run, once it is loaded. Written while `process` is held.
+    running_since: Mutex<Option<Instant>>,
     /// The last call to the plugin was not answered.
     mute: AtomicBool,
     /// The device was dropped.
@@ -265,6 +272,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         ended: Mutex::new(None),
         past_crash: Mutex::new(None),
         restarts: AtomicU32::new(1),
+        running_since: Mutex::new(None),
         mute: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         late: AtomicU32::new(0),
@@ -363,22 +371,29 @@ impl Shared {
         if self.take_flags(&process) {
             super::clap::LATENCY_CHANGED.store(true, Release);
         }
-        {
-            // The process may have ended meanwhile, and `failed` been here before.
-            let current = self.process.lock();
-            if !current.as_ref().is_some_and(|p| Arc::ptr_eq(p, &process)) {
-                return Err(Failure::Died);
-            }
-            self.mute.store(false, Relaxed);
-            // The audio thread only takes a process when it can give the old one back.
-            drop(self.retired.lock().take());
-            *self.next.lock() = Some(process);
-            self.set_health(Health::Running);
+        if !self.hand_over(process, Instant::now()) {
+            return Err(Failure::Died);
         }
         if self.closed.load(Acquire) {
             self.close();
         }
         Ok(loaded)
+    }
+
+    /// Gives a process whose plugin is loaded to the audio thread. False if it ended meanwhile, and
+    /// `failed` was here before.
+    fn hand_over(&self, process: Arc<Process>, now: Instant) -> bool {
+        let current = self.process.lock();
+        if !current.as_ref().is_some_and(|p| Arc::ptr_eq(p, &process)) {
+            return false;
+        }
+        *self.running_since.lock() = Some(now);
+        self.mute.store(false, Relaxed);
+        // The audio thread only takes a process when it can give the old one back.
+        drop(self.retired.lock().take());
+        *self.next.lock() = Some(process);
+        self.set_health(Health::Running);
+        true
     }
 
     /// Sends what changed while the plugin was loading, then opens it to calls. `want` is not
@@ -410,7 +425,7 @@ impl Shared {
     }
 
     /// A process of this device ended or froze. Called by the watcher.
-    fn failed(self: &Arc<Self>, process: &Arc<Process>, how: String) {
+    fn failed(self: &Arc<Self>, process: &Arc<Process>, how: String, now: Instant) {
         let mut current = self.process.lock();
         if self.closed.load(Acquire) || !current.as_ref().is_some_and(|p| Arc::ptr_eq(p, process)) {
             return;
@@ -418,7 +433,11 @@ impl Shared {
         *current = None;
         self.editor_open.store(false, Relaxed);
         eprintln!("bubbleton: {} {how}", self.name);
-        let again = self.restarts.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok();
+        // A plugin that did not finish loading has not run at all.
+        let since = self.running_since.lock().take();
+        let ran_well = since.is_some_and(|t| now.saturating_duration_since(t) >= GOOD_RUN);
+        let left = |n: u32| n.max(ran_well.into()).checked_sub(1);
+        let again = self.restarts.try_update(AcqRel, Acquire, left).is_ok();
         let restarted = (again && how != RELOADED).then(|| how.clone());
         self.past_crash.lock().clone_from(&restarted);
         *self.ended.lock() = restarted;
@@ -805,7 +824,7 @@ impl Watcher {
                 self.closing.fetch_sub(1, AcqRel);
             } else if let Some(owner) = w.owner.upgrade() {
                 let told = std::mem::take(&mut *p.end.lock());
-                owner.failed(p, if told.is_empty() { how } else { told });
+                owner.failed(p, if told.is_empty() { how } else { told }, Instant::now());
             }
             return true;
         }
@@ -819,7 +838,7 @@ impl Watcher {
                 p.bury();
                 w.kill_at = Some(Instant::now() + DUMP_LIMIT);
                 if let Some(owner) = w.owner.upgrade() {
-                    owner.failed(p, "crashed".into());
+                    owner.failed(p, "crashed".into(), Instant::now());
                 }
             } else if late >= FREEZE {
                 *p.end.lock() = "stopped responding".into();
@@ -895,4 +914,88 @@ fn start_process() -> std::io::Result<Arc<Process>> {
         sent: AtomicU32::new(0),
         sent_at: AtomicU64::new(0),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device whose processes are made up: a unit test has no program to start.
+    fn device() -> (DeviceRef, Arc<Shared>) {
+        let desc = PluginDesc::builtin("/missing/fx.clap", "Fx");
+        let dev = load(&desc, DevKind::Clap, 48000.0, 256).unwrap();
+        let shared = Arc::clone(&dev.imp.as_any().downcast_ref::<Isolated>().unwrap().0);
+        (dev, shared)
+    }
+
+    fn process() -> Arc<Process> {
+        let (map, memory) = Map::create().unwrap();
+        Arc::new(Process {
+            pid: 0,
+            map,
+            socket: UnixStream::pair().unwrap().0,
+            writing: Mutex::new(()),
+            calls: Mutex::default(),
+            loaded: AtomicBool::new(true),
+            pidfd: memory,
+            dead: AtomicBool::new(true),
+            end: Mutex::default(),
+            // It is never signalled.
+            gone: AtomicBool::new(true),
+            sent: AtomicU32::new(0),
+            sent_at: AtomicU64::new(0),
+        })
+    }
+
+    /// Lets the plugin fail after it ran for `run`, or while loading. True if it is started again;
+    /// the user is told either way.
+    fn fails(dev: &DeviceRef, s: &Arc<Shared>, how: &str, run: Option<Duration>) -> bool {
+        let (p, start) = (process(), Instant::now());
+        *s.process.lock() = Some(Arc::clone(&p));
+        if run.is_some() {
+            assert!(s.hand_over(Arc::clone(&p), start));
+            assert_eq!(dev.imp.health(), Health::Running);
+        }
+        s.failed(&p, how.into(), start + run.unwrap_or(GOOD_RUN * 9));
+        assert_eq!(s.restarts.load(Acquire), 0, "each restart is used up at once");
+        let again = dev.imp.past_crash().is_some();
+        if again {
+            assert_eq!(dev.imp.past_crash().as_deref(), Some(how));
+            // The new start ends here, for want of a program. The next failure comes after it.
+            while !matches!(dev.imp.health(), Health::Crashed(_)) {
+                std::thread::yield_now();
+            }
+        } else {
+            assert_eq!(dev.imp.health(), Health::Crashed(how.into()));
+        }
+        again
+    }
+
+    const SOON: Option<Duration> = Some(Duration::from_secs(1));
+    const ALMOST: Option<Duration> = Some(Duration::from_secs(GOOD_RUN.as_secs() - 1));
+    const LONG: Option<Duration> = Some(GOOD_RUN);
+
+    #[test]
+    fn a_good_run_gives_the_restart_back() {
+        let (dev, s) = device();
+        assert!(fails(&dev, &s, "crashed", SOON));
+        for how in ["crashed", "stopped responding", "crashed"] {
+            assert!(fails(&dev, &s, how, LONG), "{how}");
+        }
+        // One restart, not one for each good run.
+        assert!(!fails(&dev, &s, "crashed", SOON));
+    }
+
+    #[test]
+    fn a_plugin_that_keeps_failing_is_given_up() {
+        for run in [None, SOON, ALMOST] {
+            let (dev, s) = device();
+            assert!(fails(&dev, &s, "crashed", run));
+            assert!(!fails(&dev, &s, "crashed", run), "after {run:?}");
+        }
+        // A good run before a load that fails says nothing about the load.
+        let (dev, s) = device();
+        assert!(fails(&dev, &s, "crashed", LONG));
+        assert!(!fails(&dev, &s, "crashed", None));
+    }
 }
