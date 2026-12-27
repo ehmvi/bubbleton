@@ -98,10 +98,20 @@ struct Loader {
 struct Autosave {
     writer: JoinHandle<std::io::Result<()>>,
     started: Instant,
-    /// It took over the mark that a plugin was edited, which comes back if it fails.
-    edited: bool,
     /// The status told that it takes long.
     slow: bool,
+}
+
+/// Plugin states being read by a thread of their own, for the next save: a plugin may take long
+/// to answer, or never do.
+#[cfg(target_os = "linux")]
+struct Reading {
+    /// Each device with its state (hex), as they come.
+    states: crossbeam_channel::Receiver<(DeviceRef, String)>,
+    reader: JoinHandle<()>,
+    started: Instant,
+    /// Devices the UI thread read too meanwhile: this reading may have an older state of them.
+    synced: Vec<std::sync::Weak<device::Device>>,
 }
 
 /// State owned by this module (worker thread handles, timers, ...).
@@ -137,6 +147,13 @@ pub struct State {
     pub(super) unsaved: bool,
     /// The autosave being written. While there is one, nothing else writes the session file.
     autosave: Option<Autosave>,
+    #[cfg(target_os = "linux")]
+    reading: Option<Reading>,
+    /// When plugin states were last read for a save, and when those of all plugins were.
+    #[cfg(target_os = "linux")]
+    last_read: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    last_read_all: Option<Instant>,
     /// Status text of a failed or slow session save, until one works.
     save_error: Option<String>,
     /// The last audio start failed for want of a server: when it was last looked for.
@@ -159,12 +176,7 @@ fn buffer_note(chosen: usize, now: usize) -> Option<String> {
 /// Copies the state of the built-in devices of a chain (racks included) into their
 /// descriptions; plugins are left alone.
 pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
-    let builtin = |d: &DeviceRef| {
-        !matches!(
-            d.kind,
-            device::DevKind::Vst2 | device::DevKind::Vst3 | device::DevKind::Clap
-        )
-    };
+    let builtin = |d: &DeviceRef| !is_plugin(d);
     for (desc, l) in descs.iter_mut().zip(live) {
         match l {
             Live::Dev(d) if builtin(d) => desc.state = model::hex_encode(&d.imp.state()),
@@ -183,6 +195,11 @@ pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
     }
 }
 
+fn is_plugin(d: &DeviceRef) -> bool {
+    use device::DevKind::{Clap, Vst2, Vst3};
+    matches!(d.kind, Vst2 | Vst3 | Clap)
+}
+
 /// Quiet time after a change before the session is saved.
 const SAVE_DIRTY: Duration = Duration::from_secs(2);
 /// Quiet time after a plugin reported an edit before the session is saved.
@@ -192,6 +209,13 @@ const SAVE_EDITED: Duration = Duration::from_secs(5);
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 /// An autosave that takes this long is told in the status.
 const SAVE_SLOW: Duration = Duration::from_secs(10);
+
+/// How long a save waits for plugin states being read. They then go into the next one.
+#[cfg(target_os = "linux")]
+const READ_WAIT: Duration = Duration::from_secs(1);
+/// Time between reads of every plugin, also of those that reported no edit: not all plugins do.
+#[cfg(target_os = "linux")]
+const READ_ALL: Duration = Duration::from_secs(300);
 
 /// Session edits save at two seconds. Plugin-only edits wait beyond five seconds.
 fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
@@ -205,6 +229,7 @@ fn plugin_edited() -> bool {
         || crate::plugin::clap::PLUGIN_EDITED.load(Ordering::Relaxed)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn mark_plugin_edited() {
     crate::plugin::vst2::PLUGIN_EDITED.store(true, Ordering::Relaxed);
 }
@@ -596,13 +621,136 @@ impl App {
         self.midi.set_maps(&self.sess.maps);
         self.note_edits();
         self.poll_autosave();
+        #[cfg(target_os = "linux")]
+        self.poll_states();
+        if !self.loading {
+            self.save_when_due();
+        }
+    }
+
+    fn save_when_due(&mut self) {
         let since = self.last_save.elapsed();
-        if !self.loading
-            && self.core.autosave.is_none()
-            && save_due(self.core.unsaved, plugin_edited(), since)
-            && (self.core.save_error.is_none() || since >= SAVE_RETRY)
-        {
+        let free = self.core.autosave.is_none() && (self.core.save_error.is_none() || since >= SAVE_RETRY);
+        #[cfg(target_os = "linux")]
+        let free = {
+            self.read_states_when_due(since);
+            let reading = self.core.reading.as_ref();
+            free && reading.is_none_or(|r| r.started.elapsed() >= READ_WAIT)
+        };
+        // Plugin calls run on this thread, so there is no other to read them on.
+        #[cfg(not(target_os = "linux"))]
+        if free && plugin_edited() && save_due(self.core.unsaved, true, since) {
+            self.sync_plugin_states();
+            self.core.unsaved = true;
+        }
+        if free && save_due(self.core.unsaved, false, since) {
             self.autosave();
+        }
+    }
+
+    /// Starts to read the states of the plugins that reported an edit, and now and then of all
+    /// of them, for a save that is due.
+    #[cfg(target_os = "linux")]
+    fn read_states_when_due(&mut self, since: Duration) {
+        let past = |t: Option<Instant>, wait| t.is_none_or(|t| t.elapsed() >= wait);
+        if self.core.reading.is_some() || !past(self.core.last_read, SAVE_DIRTY) {
+            return;
+        }
+        let edited = plugin_edited();
+        let all = past(self.core.last_read_all, READ_ALL);
+        if !(edited || all) {
+            return;
+        }
+        let mut devs = Vec::new();
+        for c in &self.chans {
+            if let Some(live) = live_of(c) {
+                device::for_each(live, &mut |d| {
+                    if is_plugin(d) {
+                        devs.push(d.clone());
+                    }
+                });
+            }
+        }
+        // Settings may also change in an open window without any other edit.
+        let open = || devs.iter().any(|d| d.imp.editor_open());
+        if !save_due(self.core.unsaved, edited, since) && !(all && open()) {
+            return;
+        }
+        self.core.last_read = Some(Instant::now());
+        // Edits plugins tell of from here on belong to the next reading.
+        clear_plugin_edited();
+        if all {
+            self.core.last_read_all = self.core.last_read;
+        } else {
+            devs.retain(|d| d.imp.edited());
+        }
+        if devs.is_empty() {
+            return;
+        }
+        let (tx, states) = crossbeam_channel::unbounded();
+        let reader = std::thread::Builder::new().name("plugin states".into()).spawn(move || {
+            for dev in devs {
+                let state = model::hex_encode(&dev.imp.state());
+                // Nobody waits for the rest.
+                if tx.send((dev, state)).is_err() {
+                    break;
+                }
+            }
+        });
+        match reader {
+            Ok(reader) => {
+                self.core.reading = Some(Reading {
+                    states,
+                    reader,
+                    started: Instant::now(),
+                    synced: Vec::new(),
+                })
+            }
+            Err(e) => {
+                eprintln!("bubbleton: cannot start the reader of plugin states: {e}");
+                mark_plugin_edited();
+            }
+        }
+    }
+
+    /// Takes the plugin states read so far. A device that was removed meanwhile needs them no
+    /// more.
+    #[cfg(target_os = "linux")]
+    fn poll_states(&mut self) {
+        let Some(r) = &self.core.reading else { return };
+        // Asked first, so that nothing sent before the end is missed.
+        let ended = r.reader.is_finished();
+        let mut got: Vec<_> = r.states.try_iter().collect();
+        let mut unsure = false;
+        if !got.is_empty() {
+            for c in &mut self.chans {
+                if c.live.len() != c.s.plugins.len() {
+                    continue;
+                }
+                for (d, live) in device::pairs(&mut c.s.plugins, &c.live) {
+                    let Some(i) = got.iter().position(|(dev, _)| std::sync::Arc::ptr_eq(dev, live)) else {
+                        continue;
+                    };
+                    let (_, state) = got.swap_remove(i);
+                    if d.state == state {
+                        continue;
+                    }
+                    if r.synced.iter().any(|n| std::ptr::eq(n.as_ptr(), &raw const **live)) {
+                        unsure = true;
+                        continue;
+                    }
+                    d.state = state;
+                    self.core.unsaved = true;
+                }
+            }
+        }
+        if unsure {
+            // Which of the two is newer is not known, and this one may have taken an edit along.
+            self.core.last_read_all = None;
+            mark_plugin_edited();
+        }
+        if ended {
+            self.core.reading = None;
         }
     }
 
@@ -716,6 +864,8 @@ impl App {
                             if let Some(next) =
                                 sync_device(p, dev.as_ref(), wanted, rate, missing, &mut failed, &mut defer)
                             {
+                                // The state it had goes to the file.
+                                self.core.unsaved |= matches!(next, Live::Unloaded);
                                 *dev = match next {
                                     Live::Dev(d) => Some(d),
                                     _ => None,
@@ -732,6 +882,7 @@ impl App {
                     };
                     let wanted = device::should_load(active, desc.enabled, true, true);
                     if let Some(next) = sync_device(desc, dev, wanted, rate, missing, &mut failed, &mut defer) {
+                        self.core.unsaved |= matches!(next, Live::Unloaded);
                         *slot = next;
                         self.need_rebuild = true;
                     }
@@ -935,13 +1086,30 @@ impl App {
         device::load(desc, sr, block)
     }
 
-    /// Copies the state of every live device into its description.
+    /// Copies the state of every live device into its description, waiting for each.
     pub fn sync_plugin_states(&mut self) {
+        // Before the reads: an edit made during one belongs to the next save.
+        clear_plugin_edited();
+        for i in 0..self.chans.len() {
+            self.sync_states_of(i, 0..usize::MAX);
+        }
+    }
+
+    /// [`App::sync_plugin_states`] for some top-level devices of one strip, racks with all in them.
+    pub(super) fn sync_states_of(&mut self, strip: usize, devs: std::ops::Range<usize>) {
+        let Some(c) = self.chans.get_mut(strip) else { return };
+        let n = c.live.len();
         // A strip whose devices are not loaded keeps the states it was loaded with.
-        for c in &mut self.chans {
-            if c.live.len() == c.s.plugins.len() {
-                device::sync_states(&mut c.s.plugins, &c.live);
-            }
+        if n != c.s.plugins.len() {
+            return;
+        }
+        let devs = devs.start.min(n)..devs.end.min(n);
+        let live = &c.live[devs.clone()];
+        // The file does not have them yet, whether or not the plugin told of an edit.
+        self.core.unsaved |= device::sync_states(&mut c.s.plugins[devs], live);
+        #[cfg(target_os = "linux")]
+        if let Some(r) = &mut self.core.reading {
+            device::for_each(live, &mut |d| r.synced.push(std::sync::Arc::downgrade(d)));
         }
     }
 
@@ -954,21 +1122,20 @@ impl App {
     /// also collects plugin states first.
     pub fn save_session(&mut self, force: bool) {
         self.end_autosave();
-        self.collect_states(force);
+        if force {
+            self.sync_plugin_states();
+        } else {
+            self.collect_builtin_states();
+        }
         self.write_session();
     }
 
-    /// Copies device states into the descriptions before a save. The states of built-in
-    /// devices are always collected: their edits only mark the session dirty, and reading them
-    /// needs no plugin call.
-    fn collect_states(&mut self, force: bool) {
-        if force || plugin_edited() {
-            self.sync_plugin_states();
-        } else {
-            for c in &mut self.chans {
-                if c.live.len() == c.s.plugins.len() {
-                    sync_builtin_states(&mut c.s.plugins, &c.live);
-                }
+    /// Copies the states of built-in devices into the descriptions before a save: their edits
+    /// only mark the session dirty, and reading them needs no plugin call.
+    fn collect_builtin_states(&mut self) {
+        for c in &mut self.chans {
+            if c.live.len() == c.s.plugins.len() {
+                sync_builtin_states(&mut c.s.plugins, &c.live);
             }
         }
     }
@@ -985,10 +1152,7 @@ impl App {
     /// saw this one end, with the mixer as it is by then, so an older session never replaces a
     /// newer one.
     fn autosave(&mut self) {
-        self.collect_states(false);
-        // Edits plugins tell of from here on belong to the next save.
-        let edited = plugin_edited();
-        clear_plugin_edited();
+        self.collect_builtin_states();
         let mut sess = self.sess.clone();
         sess.strips = self.chans.iter().map(|c| c.s.clone()).collect();
         let path = self.session_path();
@@ -1001,16 +1165,10 @@ impl App {
                 self.core.autosave = Some(Autosave {
                     writer,
                     started: Instant::now(),
-                    edited,
                     slow: false,
                 });
             }
-            Err(_) => {
-                if edited {
-                    mark_plugin_edited();
-                }
-                self.write_session();
-            }
+            Err(_) => self.write_session(),
         }
     }
 
@@ -1031,11 +1189,7 @@ impl App {
     /// Waits for the autosave, if there is one, and takes its outcome.
     fn end_autosave(&mut self) {
         let Some(save) = self.core.autosave.take() else { return };
-        let outcome = save.writer.join();
-        if save.edited && !matches!(outcome, Ok(Ok(()))) {
-            mark_plugin_edited();
-        }
-        match outcome {
+        match save.writer.join() {
             Ok(saved) => self.session_saved(saved),
             // The writer panicked: this save is made here instead, with the edits made since.
             Err(_) => self.save_session(false),
@@ -1054,7 +1208,6 @@ impl App {
         self.sess.strips.clear();
         if saved.is_ok() {
             self.core.unsaved = false;
-            clear_plugin_edited();
         }
         self.session_saved(saved);
     }
@@ -1171,6 +1324,12 @@ impl App {
         // First, so that nothing that goes wrong below ends the program in the middle of it.
         self.end_autosave();
         self.core.programs = programs::Programs::default();
+        // What was read so far stands in for a plugin that does not answer below. Nothing more
+        // of it is taken: the states read from here on are newer.
+        #[cfg(target_os = "linux")]
+        self.poll_states();
+        #[cfg(target_os = "linux")]
+        let reader = self.core.reading.take().map(|r| r.reader);
         #[cfg(target_os = "macos")]
         self.sync_plugin_states();
         #[cfg(target_os = "linux")]
@@ -1233,6 +1392,9 @@ impl App {
                 device::close_editors(l);
             }
             drop(lives);
+            // It may still hold a device.
+            #[cfg(target_os = "linux")]
+            let _ = reader.map(JoinHandle::join);
             #[cfg(target_os = "linux")]
             crate::plugin::isolated::wait_closed();
         };
@@ -2597,7 +2759,6 @@ mod tests {
         app.core.autosave = Some(Autosave {
             writer,
             started: Instant::now(),
-            edited: false,
             slow: false,
         });
         write
@@ -2717,7 +2878,6 @@ mod tests {
         app.core.autosave = Some(Autosave {
             writer: std::thread::spawn(|| panic!("writer panic (expected by this test)")),
             started: Instant::now(),
-            edited: false,
             slow: false,
         });
         finish_autosave(&mut app);
@@ -2778,9 +2938,361 @@ mod tests {
         n
     }
 
-    /// Any order of edits, ticks, bad disks, panics and quits. The file always parses, holds
-    /// the mixer of one moment, never goes back to an older one, and holds every edit once
-    /// the mixer has settled or has been quit. In a process of its own, since the edit marks
+    /// Lets time pass until every edit is on the disk.
+    fn settle(app: &mut App) {
+        for _ in 0..2000 {
+            late_tick(app);
+            app.end_autosave();
+            #[cfg(target_os = "linux")]
+            let reading = app.core.reading.is_some();
+            #[cfg(not(target_os = "linux"))]
+            let reading = false;
+            if !reading && !app.unsaved() && !plugin_edited() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("never saved: {}", app.status);
+    }
+
+    /// A plugin as [`crate::plugin::isolated`] shows it to the mixer: a hung one gives its last
+    /// known state, and still has its edit to tell. While `held`, its answer is on the way.
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct Remote {
+        value: std::sync::atomic::AtomicU64,
+        known: std::sync::atomic::AtomicU64,
+        edited: std::sync::atomic::AtomicBool,
+        hung: std::sync::atomic::AtomicBool,
+        held: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicU32,
+        /// Held during a read.
+        busy: parking_lot::Mutex<()>,
+        slow_us: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Remote {
+        fn edit(&self, n: u64) {
+            self.value.store(n, Ordering::SeqCst);
+            self.edited.store(true, Ordering::SeqCst);
+            if !self.hung.load(Ordering::SeqCst) {
+                mark_plugin_edited();
+            }
+        }
+        fn answers_again(&self) {
+            self.hung.store(false, Ordering::SeqCst);
+            if self.edited.load(Ordering::SeqCst) {
+                mark_plugin_edited();
+            }
+        }
+        /// What a full read gives.
+        fn full(&self) -> String {
+            let from = if self.hung.load(Ordering::SeqCst) {
+                &self.known
+            } else {
+                &self.value
+            };
+            model::hex_encode(&from.load(Ordering::SeqCst).to_be_bytes())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct RemoteRef(std::sync::Arc<Remote>);
+    #[cfg(target_os = "linux")]
+    impl device::Processor for RemoteRef {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+        fn state(&self) -> Vec<u8> {
+            let r = &self.0;
+            let _busy = r.busy.lock();
+            r.reads.fetch_add(1, Ordering::SeqCst);
+            if !r.hung.load(Ordering::SeqCst) {
+                r.edited.store(false, Ordering::SeqCst);
+                let value = r.value.load(Ordering::SeqCst);
+                if r.slow_us > 0 {
+                    std::thread::sleep(Duration::from_micros(r.slow_us));
+                }
+                r.known.store(value, Ordering::SeqCst);
+                let end = Instant::now() + Duration::from_secs(20);
+                while r.held.load(Ordering::SeqCst) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return value.to_be_bytes().to_vec();
+            }
+            r.known.load(Ordering::SeqCst).to_be_bytes().to_vec()
+        }
+        fn edited(&self) -> bool {
+            self.0.edited.load(Ordering::SeqCst) && !self.0.hung.load(Ordering::SeqCst)
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Puts a [`Remote`] plugin alone on a strip.
+    #[cfg(target_os = "linux")]
+    fn remote(app: &mut App, strip: usize, slow_us: u64) -> std::sync::Arc<Remote> {
+        counted(app, strip, device::DevKind::Clap);
+        let r = std::sync::Arc::new(Remote {
+            slow_us,
+            ..Default::default()
+        });
+        let Live::Dev(dev) = &mut app.chans[strip].live[0] else {
+            unreachable!()
+        };
+        std::sync::Arc::get_mut(dev).unwrap().imp = Box::new(RemoteRef(r.clone()));
+        r
+    }
+
+    /// A tick with every wait of the autosave over.
+    fn late_tick(app: &mut App) {
+        app.last_save = ago(11);
+        #[cfg(target_os = "linux")]
+        {
+            app.core.last_read = None;
+        }
+        app.tick();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_reading(app: &mut App) {
+        let r = app.core.reading.as_ref().expect("no reading was started");
+        while !r.reader.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// While a plugin takes its time to answer, ticks go on, other edits are saved without it,
+    /// what is edited meanwhile is saved next, and a device removed meanwhile is no trouble.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tick_does_not_wait_for_a_plugin() {
+        if isolated_home().is_none() {
+            return;
+        }
+        let (mut app, dir) = temp_app("held-plugin");
+        let saved = |strip: usize| {
+            let s = persist::load_session_from(&dir.join("session.json")).0;
+            s.strips[strip].plugins[0].state.clone()
+        };
+        let plugins: Vec<_> = (0..3).map(|i| remote(&mut app, i, 0)).collect();
+        app.touch();
+        settle(&mut app);
+        let reads = |i: usize| plugins[i].reads.load(Ordering::SeqCst);
+        let before = [reads(0), reads(1), reads(2)];
+        plugins[1].held.store(true, Ordering::SeqCst);
+        plugins[1].edit(1);
+        late_tick(&mut app);
+        while reads(1) == before[1] {
+            std::thread::yield_now();
+        }
+        // Read already, so this belongs to the next reading.
+        plugins[1].edit(2);
+        app.chans[0].s.name = "Mixer".into();
+        app.touch();
+        late_tick(&mut app);
+        assert!(app.core.autosave.is_none(), "a save waits a moment for the plugin");
+        app.core.reading.as_mut().unwrap().started = ago(2);
+        late_tick(&mut app);
+        finish_autosave(&mut app);
+        let s = persist::load_session_from(&dir.join("session.json")).0;
+        assert_eq!(s.strips[0].name, "Mixer");
+        assert!(plugins[1].held.load(Ordering::SeqCst) && app.core.reading.is_some());
+
+        plugins[1].held.store(false, Ordering::SeqCst);
+        finish_reading(&mut app);
+        app.poll_states();
+        assert_eq!(app.chans[1].s.plugins[0].state, "0000000000000001");
+        assert!(app.unsaved() && plugin_edited());
+        settle(&mut app);
+        assert_eq!(saved(1), "0000000000000002");
+        // Only the one that was edited was asked.
+        assert_eq!([reads(0), reads(1), reads(2)], [before[0], before[1] + 2, before[2]]);
+
+        // Removed while it is read.
+        plugins[2].held.store(true, Ordering::SeqCst);
+        plugins[2].edit(3);
+        late_tick(&mut app);
+        while reads(2) == before[2] {
+            std::thread::yield_now();
+        }
+        app.chans[2].s.plugins.clear();
+        app.chans[2].live.clear();
+        app.touch_structure();
+        plugins[2].held.store(false, Ordering::SeqCst);
+        settle(&mut app);
+        let s = persist::load_session_from(&dir.join("session.json")).0;
+        assert!(s.strips[2].plugins.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A state read on the UI thread is not replaced by an older one still on its way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_newer_state_is_not_replaced_by_the_one_on_its_way() {
+        if isolated_home().is_none() {
+            return;
+        }
+        for shut in [false, true] {
+            let (mut app, dir) = temp_app("newer-state");
+            let plugin = remote(&mut app, 0, 0);
+            plugin.edit(1);
+            late_tick(&mut app);
+            finish_reading(&mut app);
+            // Without a word from the plugin.
+            plugin.value.store(2, Ordering::SeqCst);
+            if shut {
+                app.shutdown();
+            } else {
+                app.sync_states_of(0, 0..1);
+                app.poll_states();
+                assert_eq!(app.chans[0].s.plugins[0].state, plugin.full());
+                assert!(app.unsaved());
+                settle(&mut app);
+            }
+            let s = persist::load_session_from(&dir.join("session.json")).0;
+            assert_eq!(s.strips[0].plugins[0].state, plugin.full());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Settings changed without a word are saved with the next save after five minutes, and
+    /// without any other edit while a plugin window is open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plugin_that_tells_of_no_edit_is_saved_now_and_then() {
+        if isolated_home().is_none() {
+            return;
+        }
+        let (mut app, dir) = temp_app("silent");
+        let saved = || {
+            persist::load_session_from(&dir.join("session.json")).0.strips[0].plugins[0]
+                .state
+                .clone()
+        };
+        let plugin = remote(&mut app, 0, 0);
+        app.touch();
+        settle(&mut app);
+        plugin.value.store(7, Ordering::SeqCst);
+        app.touch();
+        settle(&mut app);
+        assert_eq!(saved(), "0000000000000000");
+        app.core.last_read_all = Some(ago(301));
+        late_tick(&mut app);
+        assert!(app.core.reading.is_none(), "nothing is due");
+        app.touch();
+        settle(&mut app);
+        assert_eq!(saved(), plugin.full());
+        // The last state of a plugin that is unloaded, too.
+        plugin.value.store(8, Ordering::SeqCst);
+        app.chans[0].s.plugins[0].enabled = false;
+        settle(&mut app);
+        assert!(matches!(app.chans[0].live[0], Live::Unloaded));
+        assert_eq!(saved(), plugin.full());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Any order of edits, told or not, hung plugins, copies, removals, undos and ticks: copies and
+    /// undo hold what a full read gives at that moment, and so does the file in the end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plugin_states_are_those_of_a_full_read() {
+        if isolated_home().is_none() {
+            return;
+        }
+        let one = std::env::var("SAVE_TEST_SEED").ok().and_then(|s| s.parse().ok());
+        let rounds = std::env::var("SAVE_TEST_ROUNDS").map_or(60, |s| s.parse().unwrap());
+        for seed in one.map_or(0..rounds, |s: u32| s..s + 1) {
+            clear_plugin_edited();
+            let (mut app, dir) = temp_app("full-read");
+            let mut rng = seed.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+            let mut below = move |n: u32| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng >> 16) % n
+            };
+            // `None` once removed.
+            let mut plugins: Vec<_> = (0..4)
+                .map(|i| Some(remote(&mut app, i, [0, 300, 2000][below(3) as usize])))
+                .collect();
+            let mut silent = false;
+            for n in 1..=below(80) as u64 {
+                let i = below(4) as usize;
+                let Some(p) = plugins[i].clone() else { continue };
+                match below(16) {
+                    0..=3 if p.hung.load(Ordering::SeqCst) => p.answers_again(),
+                    0..=3 => p.edit(n),
+                    4 if !p.hung.load(Ordering::SeqCst) => {
+                        p.value.store(n, Ordering::SeqCst);
+                        silent = true;
+                    }
+                    5 => {
+                        let _between_reads = p.busy.lock();
+                        p.hung.store(true, Ordering::SeqCst);
+                    }
+                    6 => {
+                        app.sync_states_of(i, 0..1);
+                        assert_eq!(app.chans[i].s.plugins[0].state, p.full(), "seed {seed}: copy");
+                    }
+                    7 => {
+                        app.sync_plugin_states();
+                        for (c, p) in app.chans.iter().zip(&plugins) {
+                            if let Some(p) = p {
+                                assert_eq!(c.s.plugins[0].state, p.full(), "seed {seed}: preset");
+                            }
+                        }
+                        silent &= plugins.iter().flatten().any(|p| p.hung.load(Ordering::SeqCst));
+                    }
+                    8 => {
+                        app.checkpoint();
+                        let had = p.full();
+                        app.chans[i].s.plugins.clear();
+                        app.chans[i].live.clear();
+                        app.touch_structure();
+                        app.checkpoint();
+                        app.undo_redo(false);
+                        assert_eq!(app.chans[i].s.plugins[0].state, had, "seed {seed}: undo");
+                        tick_until(&mut app, |a| !a.loading);
+                        // It cannot be loaded again, and keeps its state from here on.
+                        plugins[i] = None;
+                    }
+                    9 => {
+                        app.touch();
+                    }
+                    10 => std::thread::sleep(Duration::from_micros(below(3000).into())),
+                    _ => late_tick(&mut app),
+                }
+            }
+            for p in plugins.iter().flatten().filter(|_| below(2) == 0) {
+                p.answers_again();
+            }
+            let want: Vec<_> = plugins.iter().map(|p| p.as_ref().map(|p| p.full())).collect();
+            if below(2) == 0 {
+                if silent {
+                    app.core.last_read_all = None;
+                }
+                app.touch();
+                settle(&mut app);
+            } else {
+                app.shutdown();
+            }
+            let s = persist::load_session_from(&dir.join("session.json")).0;
+            for (i, want) in want.iter().enumerate() {
+                let state = &s.strips[i].plugins[0].state;
+                match want {
+                    Some(want) => assert_eq!(state, want, "seed {seed}: strip {i}"),
+                    None => assert_eq!(state, &app.chans[i].s.plugins[0].state, "seed {seed}"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Any order of edits, ticks, bad disks, panics and quits. The file always parses, never goes
+    /// back to an older setting, and holds every edit once the mixer has settled or has been
+    /// quit. The mixer's own settings in it are those of one moment; a plugin's state is read
+    /// beside the UI thread and may be older. In a process of its own, since the edit marks
     /// belong to all plugins.
     #[test]
     fn no_order_of_events_loses_the_session() {
@@ -2821,10 +3333,10 @@ mod tests {
                 }
                 had.push(now);
             };
-            let mut seen = 0;
+            let mut seen = [0; 2];
             let mut look = |had: &[[u64; 3]]| {
                 let bytes = match std::fs::read(&path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && seen == 0 => return 0,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && seen == [0; 2] => return [0; 2],
                     read => read.unwrap(),
                 };
                 let s: Session = serde_json::from_slice(&bytes).expect("the file parses");
@@ -2837,9 +3349,14 @@ mod tests {
                     }
                 };
                 let holds = [s.strips[0].name.parse().unwrap(), state(0), state(1)];
-                let at = had.iter().rposition(|h| *h == holds);
+                let own = had.iter().rposition(|h| h[..2] == holds[..2]);
+                let plugin = had.iter().rposition(|h| h[2] == holds[2]);
+                let at = own.zip(plugin).map(|(a, b)| [a, b]);
                 let at = at.unwrap_or_else(|| panic!("seed {seed}: {holds:?} never was"));
-                assert!(at >= seen, "seed {seed}: went back from {seen} to {at}");
+                assert!(
+                    at[0] >= seen[0] && at[1] >= seen[1],
+                    "seed {seed}: went back from {seen:?} to {at:?}"
+                );
                 seen = at;
                 at
             };
@@ -2847,6 +3364,7 @@ mod tests {
                 match below(12) {
                     0..=3 => edit(&mut app, &mut had, below(3)),
                     4..=8 => {
+                        late_tick(&mut app);
                         app.last_save = ago([0, 3, 6, 11][below(4) as usize]);
                         app.tick();
                     }
@@ -2867,12 +3385,7 @@ mod tests {
                 // The window goes on until all is saved.
                 0..=2 => {
                     fault::clear(&path);
-                    for _ in 0..3 {
-                        app.last_save = ago(11);
-                        app.tick();
-                        app.end_autosave();
-                    }
-                    assert!(!app.unsaved() && !plugin_edited(), "seed {seed}");
+                    settle(&mut app);
                     assert_eq!(app.status, "", "seed {seed}");
                 }
                 // The disk fails for good: the last session stays.
@@ -2905,7 +3418,7 @@ mod tests {
                     app.shutdown();
                 }
             }
-            assert_eq!(look(&had), had.len() - 1, "seed {seed}: an edit is missing");
+            assert_eq!(look(&had), [had.len() - 1; 2], "seed {seed}: an edit is missing");
             assert!(!dir.join("session.tmp").exists());
             fault::clear(&path);
             let _ = std::fs::remove_dir_all(&dir);
@@ -2967,7 +3480,7 @@ mod tests {
         finish_autosave(&mut app);
         let told = "Could not save the session, will try again: ";
         assert!(app.status.starts_with(told), "{}", app.status);
-        assert!(app.unsaved() && plugin_edited());
+        assert!(app.unsaved());
 
         // Not again before its time, whatever else the status says meanwhile.
         app.status = "Other".into();
@@ -2978,7 +3491,7 @@ mod tests {
         app.last_save = ago(11);
         app.tick();
         finish_autosave(&mut app);
-        assert!(app.status.starts_with(told) && app.unsaved() && plugin_edited());
+        assert!(app.status.starts_with(told) && app.unsaved());
 
         std::fs::remove_dir(&block).unwrap();
         app.last_save = ago(11);
