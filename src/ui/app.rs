@@ -3334,7 +3334,10 @@ mod tests {
         }
         app.engine.rebuild(cfgs, 48000.0, 64);
         // Its gain takes a moment to get there.
-        let before = (0..200).map(|_| engine_peak(&app)).last().unwrap() * 1.01;
+        for _ in 0..200 {
+            engine_peak(&app);
+        }
+        let before = engine_peak(&app) * 1.01;
         assert!((0.002..0.02).contains(&before), "{before}");
         let gone = |a: &App| {
             let chain = |l: &Live| matches!(l, Live::Rack(r) if r[0][0].is_none());
