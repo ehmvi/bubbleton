@@ -401,10 +401,20 @@ fn live_of(c: &Channel) -> Option<&[Live]> {
     (c.live.len() == c.s.plugins.len()).then_some(c.live.as_slice())
 }
 
-/// The first device a strip still waits for: one that should run and is neither loaded nor known
-/// to be `missing`. The strip counts as switched on: one that is off has its devices unloaded,
-/// and has to wait for them once it is switched on.
+fn waits(p: &PluginDesc, dev: Option<&DeviceRef>, missing: &HashSet<String>) -> bool {
+    dev.is_none() && !missing.contains(&p.path)
+}
+
+/// The first device a strip still waits for: one that should run, is not there and not known to be
+/// `missing`. One that hangs is there after 10 s, and passes its input on until it is loaded: in a
+/// show a dry strip is better than a silent one. The strip counts as switched on: one that is off
+/// has its devices unloaded, and has to wait for them once it is switched on.
 fn awaited<'a>(c: &'a Channel, missing: &HashSet<String>) -> Option<&'a PluginDesc> {
+    first_device(c, |p, dev| waits(p, dev, missing))
+}
+
+/// The first device of a strip that should run and `is` so, given its description.
+fn first_device(c: &Channel, is: impl Fn(&PluginDesc, Option<&DeviceRef>) -> bool) -> Option<&PluginDesc> {
     let live = live_of(c);
     c.s.plugins.iter().enumerate().find_map(|(i, desc)| {
         let live = live.and_then(|l| l.get(i));
@@ -414,7 +424,7 @@ fn awaited<'a>(c: &'a Channel, missing: &HashSet<String>) -> Option<&'a PluginDe
                 Some(Live::Missing(_)) => return None,
                 _ => None,
             };
-            return (desc.enabled && waits(desc, dev, missing)).then_some(desc);
+            return (desc.enabled && is(desc, dev)).then_some(desc);
         };
         let rack = match live {
             Some(Live::Rack(r)) => Some(r),
@@ -422,40 +432,34 @@ fn awaited<'a>(c: &'a Channel, missing: &HashSet<String>) -> Option<&'a PluginDe
         };
         chains.iter().enumerate().find_map(|(c, chain)| {
             let on = desc.enabled && chain.active;
-            on.then(|| chain_awaited(chain, rack.and_then(|r| r.get(c)), missing))?
+            on.then(|| chain_device(chain, rack.and_then(|r| r.get(c)), &is))?
         })
     })
 }
 
-fn waits(p: &PluginDesc, dev: Option<&DeviceRef>, missing: &HashSet<String>) -> bool {
-    match dev {
-        Some(d) => d.imp.starting(),
-        None => !missing.contains(&p.path),
-    }
-}
-
-/// [`awaited`] for one rack chain that is switched on.
-fn chain_awaited<'a>(
+/// [`first_device`] for one rack chain that is switched on.
+fn chain_device<'a>(
     chain: &'a model::ChainDesc,
     devs: Option<&Vec<Option<DeviceRef>>>,
-    missing: &HashSet<String>,
+    is: &impl Fn(&PluginDesc, Option<&DeviceRef>) -> bool,
 ) -> Option<&'a PluginDesc> {
     chain.plugins.iter().enumerate().find_map(|(j, p)| {
         let dev = devs.and_then(|d| d.get(j)?.as_ref());
-        (p.enabled && !p.is_rack() && waits(p, dev, missing)).then_some(p)
+        (p.enabled && !p.is_rack() && is(p, dev)).then_some(p)
     })
 }
 
 /// On a strip that plays, a rack or chain that was just switched on stays off in the engine until
 /// it has its devices: without them it would add the raw input to the mix.
 fn hold_racks(cfg: &mut StripCfg, c: &Channel, engine: &crate::engine::EngineHandle, missing: &HashSet<String>) {
+    let waits = |p: &PluginDesc, dev: Option<&DeviceRef>| waits(p, dev, missing);
     for (at, (desc, slot)) in c.s.plugins.iter().zip(&mut cfg.slots).enumerate() {
         let (Some(descs), Some(Live::Rack(live))) = (&desc.chains, c.live.get(at)) else {
             continue;
         };
         let Slot::Rack { enabled, chains } = slot else { continue };
         for (i, (chain, out)) in descs.iter().zip(chains).enumerate() {
-            if !(desc.enabled && out.active) || chain_awaited(chain, live.get(i), missing).is_none() {
+            if !(desc.enabled && out.active) || chain_device(chain, live.get(i), &waits).is_none() {
                 continue;
             }
             match engine.chain_on(c.s.id, at, i) {
@@ -471,6 +475,13 @@ fn hold_racks(cfg: &mut StripCfg, c: &Channel, engine: &crate::engine::EngineHan
 pub(super) fn silent_for<'a>(c: &'a Channel, missing: &HashSet<String>) -> Option<&'a PluginDesc> {
     let on = c.s.active || c.s.kind == model::Kind::Master;
     on.then(|| awaited(c, missing)).flatten()
+}
+
+/// The plugin a strip that is on plays without, because it took too long and is still loading.
+pub(super) fn plays_without(c: &Channel) -> Option<&PluginDesc> {
+    let on = c.s.active || c.s.kind == model::Kind::Master;
+    on.then(|| first_device(c, |_, dev| dev.is_some_and(|d| d.imp.starting())))
+        .flatten()
 }
 
 /// The engine configuration of one channel.
@@ -715,7 +726,7 @@ impl App {
         }
     }
 
-    /// Tells which strip is silent because a slow plugin still loads, and takes that back once
+    /// Tells which strip plays without a plugin that still loads, and takes that back once
     /// none is. Only the end of a load, or of an audio error, brings up `new` news.
     fn tell_waiting(&mut self, new: bool) {
         let shown = self.core.waiting.take().is_some_and(|s| s == self.status);
@@ -725,9 +736,9 @@ impl App {
         if !shown && !new {
             return;
         }
-        let silent = |c| Some((c, silent_for(c, &self.missing_plugins)?));
-        if let Some((c, p)) = self.chans.iter().find_map(silent) {
-            self.status = format!("{} is silent until {} is loaded", c.s.name, p.name);
+        let without = |c| Some((c, plays_without(c)?));
+        if let Some((c, p)) = self.chans.iter().find_map(without) {
+            self.status = format!("{} plays without {} until it is loaded", c.s.name, p.name);
             self.core.waiting = Some(self.status.clone());
         }
     }
@@ -3447,10 +3458,10 @@ mod tests {
         assert_eq!(play(&app), (0.0, 0.0));
     }
 
-    /// A plugin so slow that the load went on without it still keeps its strip silent, says so,
-    /// and lets the strip in once it is there. Switching it off ends the wait.
+    /// A strip plays without a plugin so slow that the load went on without it, and says so until
+    /// the plugin is there or switched off.
     #[test]
-    fn a_plugin_that_loads_on_keeps_its_strip_silent() {
+    fn a_strip_plays_without_a_plugin_that_loads_on() {
         struct Starting(std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl crate::device::Processor for Starting {
             fn prepare(&self, _: f64, _: usize) {}
@@ -3482,15 +3493,16 @@ mod tests {
         app.finish_load(Vec::new(), LoadWhy::Slots(SlotWhy::Edit));
         assert_eq!(
             app.status,
-            format!("{} is silent until Slow is loaded", app.chans[0].s.name)
+            format!("{} plays without Slow until it is loaded", app.chans[0].s.name)
         );
-        assert_eq!(play(&app), (0.0, 0.0));
-        // An audio server that went and came back meanwhile must not leave the silence unexplained.
+        assert!(silent_for(&app.chans[0], &app.missing_plugins).is_none());
+        assert!(play(&app).1 > 0.3);
+        // An audio server that went and came back meanwhile must not leave that unexplained.
         let told = std::mem::replace(&mut app.status, format!("{AUDIO_ERROR}gone"));
         app.clear_audio_error();
         assert_eq!(app.status, told);
         app.chans[0].s.plugins[0].enabled = false;
-        assert!(play(&app).1 > 0.3, "switched off by the user");
+        assert!(plays_without(&app.chans[0]).is_none(), "switched off by the user");
         app.chans[0].s.plugins[0].enabled = true;
         starting.store(false, Ordering::Relaxed);
         app.tell_waiting(false);
