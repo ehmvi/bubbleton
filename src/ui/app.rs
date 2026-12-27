@@ -776,15 +776,25 @@ impl App {
                 continue;
             }
             let active = ch.s.active;
-            for (desc, slot) in ch.s.plugins.iter_mut().zip(&mut ch.live) {
+            let id = ch.s.id;
+            // Only asked for a device that would be unloaded.
+            let fades = |chain| self.engine.fades_out(id, chain);
+            for (at, (desc, slot)) in ch.s.plugins.iter_mut().zip(&mut ch.live).enumerate() {
                 if let Live::Rack(chains) = slot {
                     let Some(cs) = &mut desc.chains else { continue };
-                    for (chain, slots) in cs.iter_mut().zip(chains) {
+                    for (c, (chain, slots)) in cs.iter_mut().zip(chains).enumerate() {
                         for (p, dev) in chain.plugins.iter_mut().zip(slots) {
                             if p.is_rack() || (dev.is_none() && missing.contains(&p.path)) {
                                 continue;
                             }
                             let wanted = device::should_load(active, p.enabled, desc.enabled, chain.active);
+                            if !wanted && dev.is_some() && p.enabled && desc.enabled {
+                                // The tick after the next block unloads it.
+                                let off = if active { Some((at, c)) } else { None };
+                                if fades(off) {
+                                    continue;
+                                }
+                            }
                             if let Some(next) =
                                 sync_device(p, dev.as_ref(), wanted, rate, missing, &mut failed, &mut defer)
                             {
@@ -803,6 +813,9 @@ impl App {
                         _ => continue,
                     };
                     let wanted = device::should_load(active, desc.enabled, true, true);
+                    if !wanted && dev.is_some() && desc.enabled && fades(None) {
+                        continue;
+                    }
                     if let Some(next) = sync_device(desc, dev, wanted, rate, missing, &mut failed, &mut defer) {
                         *slot = next;
                         self.need_rebuild = true;
@@ -3250,6 +3263,8 @@ mod tests {
         app.chans[0].s.active = false;
         app.touch();
         app.tick();
+        play(&app);
+        app.tick();
         assert!(matches!(app.chans[0].live[0], Live::Unloaded));
         play(&app);
         let hold = slow::hold("dry-a");
@@ -3290,6 +3305,61 @@ mod tests {
         assert!(play(&app).1 > 0.3, "a playing strip dropped out");
         drop(hold);
         tick_until(&mut app, |a| !a.loading);
+    }
+
+    /// A strip or a rack chain that is switched off fades out through its devices. They are unloaded
+    /// after that, or the raw input would be heard in the fade.
+    #[test]
+    fn switching_off_never_plays_the_raw_input() {
+        let quiet = || {
+            let mut p = PluginDesc::builtin(model::BUILTIN_UTILITY, "Utility");
+            let settings = [-40.0f32, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            p.state = model::hex_encode(&settings.map(f32::to_le_bytes).concat());
+            p
+        };
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![quiet()];
+        let mut app = default_app();
+        app.apply_preset("P", two_tracks([vec![quiet()], vec![rack]]));
+        tick_until(&mut app, |a| !a.loading);
+        // Not `play`: its rebuilds are not what the app does.
+        let mut cfgs = app.build_cfgs();
+        for c in &mut cfgs {
+            c.in_ports = Ports { off: 0, n: 2 };
+            c.out_ports = Ports { off: 0, n: 2 };
+        }
+        app.engine.rebuild(cfgs, 48000.0, 64);
+        // Its gain takes a moment to get there.
+        let before = (0..200).map(|_| engine_peak(&app)).last().unwrap() * 1.01;
+        assert!((0.002..0.02).contains(&before), "{before}");
+        let gone = |a: &App| {
+            let chain = |l: &Live| matches!(l, Live::Rack(r) if r[0][0].is_none());
+            (matches!(a.chans[0].live[0], Live::Unloaded), chain(&a.chans[1].live[0]))
+        };
+        let off: [fn(&mut App); 2] = [
+            |a| a.chans[0].s.active = false,
+            |a| a.chans[1].s.plugins[0].chains.as_mut().unwrap()[0].active = false,
+        ];
+        for (i, off) in off.into_iter().enumerate() {
+            off(&mut app);
+            app.touch();
+            for _ in 0..3 {
+                app.sync_unloaded_devices();
+                // As `flush_engine`, with ports.
+                let mut cfgs = app.build_cfgs();
+                for c in &mut cfgs {
+                    c.in_ports = Ports { off: 0, n: 2 };
+                    c.out_ports = Ports { off: 0, n: 2 };
+                }
+                if !app.engine.sync(&cfgs) {
+                    app.engine.rebuild(cfgs, 48000.0, 64);
+                }
+                let peak = engine_peak(&app);
+                assert!(peak <= before, "raw input at {peak}");
+            }
+            assert_eq!(gone(&app), (true, i == 1));
+        }
+        assert_eq!(engine_peak(&app), 0.0);
     }
 
     /// A plugin so slow that the load went on without it still keeps its strip silent, says so,
