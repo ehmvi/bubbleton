@@ -401,10 +401,6 @@ fn live_of(c: &Channel) -> Option<&[Live]> {
 /// to be `missing`. The strip counts as switched on: one that is off has its devices unloaded,
 /// and has to wait for them once it is switched on.
 fn awaited<'a>(c: &'a Channel, missing: &HashSet<String>) -> Option<&'a PluginDesc> {
-    let waits = |p: &PluginDesc, dev: Option<&DeviceRef>| match dev {
-        Some(d) => d.imp.starting(),
-        None => !missing.contains(&p.path),
-    };
     let live = live_of(c);
     c.s.plugins.iter().enumerate().find_map(|(i, desc)| {
         let live = live.and_then(|l| l.get(i));
@@ -414,21 +410,57 @@ fn awaited<'a>(c: &'a Channel, missing: &HashSet<String>) -> Option<&'a PluginDe
                 Some(Live::Missing(_)) => return None,
                 _ => None,
             };
-            return (desc.enabled && waits(desc, dev)).then_some(desc);
+            return (desc.enabled && waits(desc, dev, missing)).then_some(desc);
         };
         let rack = match live {
             Some(Live::Rack(r)) => Some(r),
             _ => None,
         };
         chains.iter().enumerate().find_map(|(c, chain)| {
-            let devs = rack.and_then(|r| r.get(c));
-            chain.plugins.iter().enumerate().find_map(|(j, p)| {
-                let dev = devs.and_then(|d| d.get(j)?.as_ref());
-                let on = !p.is_rack() && device::should_load(true, p.enabled, desc.enabled, chain.active);
-                (on && waits(p, dev)).then_some(p)
-            })
+            let on = desc.enabled && chain.active;
+            on.then(|| chain_awaited(chain, rack.and_then(|r| r.get(c)), missing))?
         })
     })
+}
+
+fn waits(p: &PluginDesc, dev: Option<&DeviceRef>, missing: &HashSet<String>) -> bool {
+    match dev {
+        Some(d) => d.imp.starting(),
+        None => !missing.contains(&p.path),
+    }
+}
+
+/// [`awaited`] for one rack chain that is switched on.
+fn chain_awaited<'a>(
+    chain: &'a model::ChainDesc,
+    devs: Option<&Vec<Option<DeviceRef>>>,
+    missing: &HashSet<String>,
+) -> Option<&'a PluginDesc> {
+    chain.plugins.iter().enumerate().find_map(|(j, p)| {
+        let dev = devs.and_then(|d| d.get(j)?.as_ref());
+        (p.enabled && !p.is_rack() && waits(p, dev, missing)).then_some(p)
+    })
+}
+
+/// On a strip that plays, a rack or chain that was just switched on stays off in the engine until
+/// it has its devices: without them it would add the raw input to the mix.
+fn hold_racks(cfg: &mut StripCfg, c: &Channel, engine: &crate::engine::EngineHandle, missing: &HashSet<String>) {
+    for (at, (desc, slot)) in c.s.plugins.iter().zip(&mut cfg.slots).enumerate() {
+        let (Some(descs), Some(Live::Rack(live))) = (&desc.chains, c.live.get(at)) else {
+            continue;
+        };
+        let Slot::Rack { enabled, chains } = slot else { continue };
+        for (i, (chain, out)) in descs.iter().zip(chains).enumerate() {
+            if !(desc.enabled && out.active) || chain_awaited(chain, live.get(i), missing).is_none() {
+                continue;
+            }
+            match engine.chain_on(c.s.id, at, i) {
+                Some((false, _)) => *enabled = false,
+                Some((true, false)) => out.active = false,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The plugin that keeps a strip silent: [`awaited`], for a strip that is on.
@@ -1265,7 +1297,13 @@ impl App {
 
     /// One engine configuration per channel, in strip order.
     fn build_cfgs(&self) -> Vec<StripCfg> {
-        let cfg = |c| strip_cfg(c, self.audio.as_ref(), &self.missing_plugins);
+        let cfg = |c| {
+            let mut cfg = strip_cfg(c, self.audio.as_ref(), &self.missing_plugins);
+            if !cfg.ready {
+                hold_racks(&mut cfg, c, &self.engine, &self.missing_plugins);
+            }
+            cfg
+        };
         self.chans.iter().map(cfg).collect()
     }
 
@@ -3248,6 +3286,68 @@ mod tests {
         app.tick();
         assert!(app.loading);
         assert!(play(&app).1 > 0.3, "a playing strip dropped out");
+        drop(hold);
+        tick_until(&mut app, |a| !a.loading);
+    }
+
+    /// On a strip that plays, a rack chain that is switched on is silent until it has its plugins,
+    /// and a rack stays bypassed until then. A chain that plays goes on while a plugin is added.
+    #[test]
+    fn switching_a_rack_chain_on_never_plays_the_raw_input() {
+        use crate::device::slow;
+        let mut app = default_app();
+        let mut rack = PluginDesc::rack();
+        let chains = rack.chains.as_mut().unwrap();
+        let mut second = chains[0].clone();
+        (second.active, second.plugins) = (false, vec![slow_plugin("chain-a")]);
+        // As loud as the raw input of one chain.
+        chains.push(second);
+        app.apply_preset("P", two_tracks([vec![rack], vec![]]));
+        app.chans[1].s.active = false;
+        app.touch();
+        tick_until(&mut app, |a| !a.loading);
+        let dry = play(&app).1;
+        assert!(dry > 0.1);
+        let set = |app: &mut App, what: &str| {
+            let rack = &mut app.chans[0].s.plugins[0];
+            match what {
+                "rack off" => rack.enabled = false,
+                "rack on" => rack.enabled = true,
+                _ => rack.chains.as_mut().unwrap()[1].active = what == "chain on",
+            }
+            app.touch();
+            app.tick();
+        };
+        for (off, on) in [("chain off", "chain on"), ("rack off", "rack on")] {
+            set(&mut app, off);
+            play(&app);
+            app.tick();
+            play(&app);
+            let hold = slow::hold("chain-a");
+            set(&mut app, on);
+            assert!(app.loading, "{on}");
+            let (peak, end) = play(&app);
+            assert!(
+                (peak - dry).abs() < 0.01 && (end - dry).abs() < 0.01,
+                "{on}: {peak} {end} {dry}"
+            );
+            drop(hold);
+            tick_until(&mut app, |a| !a.loading);
+            assert!(play(&app).1 > dry * 1.5, "{on}");
+        }
+
+        let hold = slow::hold("chain-b");
+        app.chans[0].s.plugins[0].chains.as_mut().unwrap()[1]
+            .plugins
+            .push(slow_plugin("chain-b"));
+        let Live::Rack(live) = &mut app.chans[0].live[0] else {
+            panic!()
+        };
+        live[1].push(None);
+        app.touch_structure();
+        app.tick();
+        assert!(app.loading);
+        assert!(play(&app).1 > dry * 1.5, "a playing chain dropped out");
         drop(hold);
         tick_until(&mut app, |a| !a.loading);
     }
