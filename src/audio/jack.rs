@@ -153,6 +153,33 @@ fn audio_ports(c: &Client, flags: PortFlags) -> Vec<String> {
     c.ports(None, Some(AUDIO_TYPE), flags)
 }
 
+/// Whether the server knows a client of this name, also while it hides its ports.
+fn client_exists(c: &Client, name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // Not `Client::uuid_of_client_by_name`, which panics on an id it cannot read.
+    // SAFETY: a live client and a C string; the server's answer is ours to free, null or not.
+    unsafe {
+        let id = jack::jack_sys::jack_get_uuid_for_client_name(c.raw(), name.as_ptr());
+        jack::jack_sys::jack_free(id.cast());
+        !id.is_null()
+    }
+}
+
+/// The physical audio ports. PipeWire hides those of a JACK client that does not run, which is
+/// so for some milliseconds when our own restart changes the rate: while the device `wanted` is a
+/// client without ports, this looks again until `until`. A client that is gone costs no wait.
+fn main_ports(c: &Client, is_input: bool, wanted: &str, until: Instant) -> Vec<String> {
+    loop {
+        let names = audio_ports(c, dir_flag(is_input) | PortFlags::IS_PHYSICAL);
+        if !ports_of(&names, wanted).is_empty() || !client_exists(c, wanted) || Instant::now() >= until {
+            return names;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Flags of the ports that carry audio *into* Bubbleton (`is_input`): other clients' outputs.
 fn dir_flag(is_input: bool) -> PortFlags {
     if is_input {
@@ -620,13 +647,15 @@ impl Backend {
         let (client, _) =
             Client::new(CLIENT_NAME, ClientOptions::NO_START_SERVER).map_err(|_| NO_SERVER.to_string())?;
 
-        let playback = audio_ports(&client, PortFlags::IS_INPUT | PortFlags::IS_PHYSICAL);
+        // Ten times the longest absence seen.
+        let until = Instant::now() + Duration::from_millis(20);
+        let playback = main_ports(&client, false, &cfg.wasapi_out, until);
         let out_dev = pick_output(&playback, &cfg.wasapi_out)
             .ok_or("No output device")?
             .to_string();
         let out_targets: Vec<String> = ports_of(&playback, &out_dev).into_iter().map(String::from).collect();
         // A missing input device is not fatal (audio-devices 2.5 item 3): no input channels.
-        let capture = audio_ports(&client, PortFlags::IS_OUTPUT | PortFlags::IS_PHYSICAL);
+        let capture = main_ports(&client, true, &cfg.wasapi_in, until);
         let in_sources: Vec<String> = if cfg.wasapi_in.is_empty() {
             Vec::new()
         } else {
@@ -1393,6 +1422,49 @@ mod tests {
         drop(b);
         std::thread::sleep(Duration::from_millis(300));
         assert!(other_client_ports("^Bubbleton:").is_empty(), "ports gone after drop");
+    }
+
+    /// An output port with the flag of a sound card's.
+    struct Physical;
+    // SAFETY: the type and size of `AudioOut`, and its flag with one more.
+    unsafe impl jack::PortSpec for Physical {
+        fn jack_port_type(&self) -> &str {
+            "32 bit float mono audio"
+        }
+        fn jack_flags(&self) -> PortFlags {
+            PortFlags::IS_OUTPUT | PortFlags::IS_PHYSICAL
+        }
+        fn jack_buffer_size(&self) -> libc::c_ulong {
+            0
+        }
+    }
+
+    /// The ports of a client that does not run are hidden: a start waits for them, but not for a
+    /// client that does not exist.
+    #[test]
+    #[ignore]
+    fn server_hidden_ports_are_waited_for() {
+        let open = |name| Client::new(name, ClientOptions::NO_START_SERVER).expect("server").0;
+        let (c, idle) = (open("Bubbleton-test"), open("Idle"));
+        let _port = idle.register_port("out", Physical).expect("port");
+        let listed = |names: &[String]| !ports_of(names, "Idle").is_empty();
+        let far = Instant::now() + Duration::from_secs(20);
+        // The server tells about new clients a moment later.
+        while !client_exists(&c, "Idle") {
+            assert!(Instant::now() < far);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!listed(&audio_ports(&c, PortFlags::IS_OUTPUT)));
+        assert!(!listed(&main_ports(&c, true, "Idle", Instant::now())));
+        for gone in ["", "Gone", "Go\0ne"] {
+            main_ports(&c, true, gone, far);
+            assert!(Instant::now() < far, "waited for {gone:?}");
+        }
+        std::thread::scope(|s| {
+            let found = s.spawn(|| main_ports(&c, true, "Idle", far));
+            let _running = idle.activate_async((), ()).expect("activate");
+            assert!(listed(&found.join().expect("main_ports")));
+        });
     }
 
     #[test]

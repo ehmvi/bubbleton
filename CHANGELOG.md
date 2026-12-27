@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, a main input or output that belongs to another audio program is no longer missed when audio
+  restarts, which left the input silent until the next restart.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed

@@ -176,6 +176,8 @@ Shared state between threads:
       other program lets go;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
+    - PipeWire hides the ports of a JACK client that does not run, as while our restart changes the
+      rate. A start looks for up to 20 ms for the ports of a main device whose client exists;
     - without a tray host, hiding minimises; plugin editor windows are unmapped while the
       main window is hidden; a panic in the UI thread still saves the session;
     - `BUBBLETON_INSTANCE` names a second, separate single-instance socket;
