@@ -133,11 +133,12 @@ Shared state between threads:
    to the window manager (it does not hide). The shell spaces frame starts by at least
    16.6 ms. Idle updates run every 33 ms with a window, once a second in the tray, and
    every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately.
-   A window in which nothing has moved for two seconds rests: it is drawn twice a second, and
-   the tick runs with it. A helper thread looks every 33 ms for whatever would change the
-   picture or give the tick work, and then asks for a frame. **A new display that moves by
-   itself, or new work for the tick, must be listed in `src/ui/rest.rs`**, or it is up to
-   half a second late.
+   A window in which nothing has moved for two seconds rests: it is drawn twice a second, and the
+   tick runs with it. A helper thread looks every 33 ms for whatever would change the picture or
+   give the tick work, and then asks for a frame. The rules are in `src/ui/rest.rs`. New state of
+   the app, new values the engine publishes and new kinds of devices do not compile without one,
+   and a test plays through every built-in device. **What no rule covers is up to half a second
+   late**: work for the tick that another thread announces in a global, for one.
    The app keeps built-in editor state across eframe runs. Editors hold weak device
    references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).

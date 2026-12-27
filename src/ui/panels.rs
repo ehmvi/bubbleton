@@ -56,7 +56,6 @@ pub struct State {
 /// Sets `app.dirty` when a value changes.
 pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef, loc: DevLoc, sidechain: Option<u32>) {
     poll_dialog(app, ui);
-    app.rest_ui.shows(dev);
     if dev.kind == DevKind::Leveler {
         app.dirty |= super::leveler::dashboard(ui, rect, dev);
         return;
@@ -434,6 +433,16 @@ pub(super) fn removing(voice: &VoiceCleaner) -> f32 {
 const TRIGGER_FLOOR: f32 = -90.0;
 
 impl State {
+    /// Opens the bigger window of a device. False if it has none.
+    pub(super) fn open_window(&mut self, ctx: &egui::Context, dev: &DeviceRef) -> bool {
+        match dev.kind {
+            DevKind::Eq => self.eqs.open(ctx, dev),
+            DevKind::Leveler => self.levelers.open(ctx, dev),
+            _ => return false,
+        }
+        true
+    }
+
     fn trigger_level(&mut self, key: usize, peak: f32, now: f64) -> f32 {
         // After 90 / 40 seconds even a full-scale peak has decayed to the floor.
         self.triggers.retain(|_, (_, last)| now - *last < 2.25);

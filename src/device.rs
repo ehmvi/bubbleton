@@ -189,6 +189,13 @@ pub struct InvalidAudio {
     told: AtomicBool,
 }
 
+impl InvalidAudio {
+    /// Whether [`newly_invalid`] has this device to name.
+    pub fn is_new(&self) -> bool {
+        self.blocks.load(Ordering::Relaxed) > 0 && !self.told.load(Ordering::Relaxed)
+    }
+}
+
 pub struct Device {
     pub path: String,
     pub cid: String,
@@ -548,10 +555,8 @@ pub fn warning(live: &[Live]) -> Option<(String, String)> {
 pub fn newly_invalid(live: &[Live]) -> Option<String> {
     let mut found = None;
     for_each(live, &mut |d| {
-        if found.is_none()
-            && d.invalid.blocks.load(Ordering::Relaxed) > 0
-            && !d.invalid.told.swap(true, Ordering::Relaxed)
-        {
+        if found.is_none() && d.invalid.is_new() {
+            d.invalid.told.store(true, Ordering::Relaxed);
             found = Some(d.name.clone());
         }
     });

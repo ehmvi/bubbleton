@@ -6,9 +6,14 @@
 //! written by another thread is listed in [`App::watch`], which the shell looks at from a
 //! helper thread at the rate of the regular frames. A slow frame every [`HEARTBEAT`] keeps the
 //! tick going and catches what is not worth watching.
+//!
+//! Nothing here can be forgotten quietly: a new field of [`App`], of its state, of the engine's
+//! handle or of the meters, and a new kind of device, do not compile until their rule is written.
+//! A display of a built-in device that moves with the sound without a rule fails a test below.
 use super::{App, leveler, panels, strip};
 use crate::builtin::{eq::Eq, gate::AdaptiveGate, ircapture, leveler::Leveler, voice::VoiceCleaner};
-use crate::device::{DeviceRef, Processor};
+use crate::device::{self, DevKind, DeviceRef, Processor};
+use crate::engine::{EngineHandle, Meter};
 use crate::shell::Rest;
 use eframe::egui;
 use std::sync::Arc;
@@ -39,7 +44,8 @@ pub struct State {
     load: i32,
 }
 
-/// Whether the display of a built-in device differs from what it shows now.
+/// Whether the tile or the window of a device differs from what it shows now. `None` if it only
+/// follows the input and the tick, or asks for its frames itself.
 fn display(dev: &DeviceRef) -> Option<Check> {
     fn check<T: Processor + 'static>(dev: &DeviceRef, moved: impl Fn(&T) -> bool + Send + Sync + 'static) -> Check {
         // Weak: a removed device must not live on here.
@@ -50,28 +56,38 @@ fn display(dev: &DeviceRef) -> Option<Check> {
         })
     }
     let any = dev.imp.as_any();
-    if let Some(d) = any.downcast_ref::<Leveler>() {
-        let shown = leveler::reading(d);
-        Some(check(dev, move |d: &Leveler| leveler::reading(d) != shown))
-    } else if let Some(d) = any.downcast_ref::<VoiceCleaner>() {
-        let shown = panels::removing(d);
-        Some(check(dev, move |d: &VoiceCleaner| {
-            panels::removing(d) != shown || d.learn_remaining_secs().is_some()
-        }))
-    } else if let Some(d) = any.downcast_ref::<AdaptiveGate>() {
-        let shown = d.gain_and_threshold();
-        Some(check(dev, move |d: &AdaptiveGate| {
-            d.gain_and_threshold() != shown || d.is_triggered() || d.is_learning()
-        }))
-    } else if let Some(d) = any.downcast_ref::<Eq>() {
-        let shown = d.measurements().live_gains();
-        Some(check(dev, move |d: &Eq| {
-            // Less than a fiftieth of a point in the largest view.
-            let now = d.measurements().live_gains();
-            now.iter().zip(&shown).any(|(a, b)| (a - b).abs() > 0.001)
-        }))
-    } else {
-        None
+    // No `_`: a new kind must say how its picture moves.
+    match dev.kind {
+        DevKind::Leveler => {
+            let shown = leveler::reading(any.downcast_ref()?);
+            Some(check(dev, move |d: &Leveler| leveler::reading(d) != shown))
+        }
+        DevKind::Voice => {
+            let shown = panels::removing(any.downcast_ref()?);
+            Some(check(dev, move |d: &VoiceCleaner| {
+                panels::removing(d) != shown || d.learn_remaining_secs().is_some()
+            }))
+        }
+        DevKind::Gate => {
+            let shown = any.downcast_ref::<AdaptiveGate>()?.gain_and_threshold();
+            Some(check(dev, move |d: &AdaptiveGate| {
+                d.gain_and_threshold() != shown || d.is_triggered() || d.is_learning()
+            }))
+        }
+        DevKind::Eq => {
+            let shown = any.downcast_ref::<Eq>()?.measurements().live_gains();
+            Some(check(dev, move |d: &Eq| d.measurements().live_gains() != shown))
+        }
+        DevKind::Vst2 | DevKind::Vst3 | DevKind::Clap => {
+            // Its editor's own close button. In a process of its own, `poll` tells of it.
+            let (shown, dev) = (dev.imp.editor_open(), Arc::downgrade(dev));
+            Some(Box::new(move || {
+                dev.upgrade().is_some_and(|d| d.imp.editor_open() != shown)
+            }))
+        }
+        // The tuner asks for its frames; a capture is work of the tick.
+        DevKind::Tuner | DevKind::IrCapture => None,
+        DevKind::Limiter | DevKind::Utility | DevKind::IrLoader => None,
     }
 }
 
@@ -135,15 +151,60 @@ impl App {
 
     /// Work that only the regular tick finishes, or that shows its progress.
     fn tick_waits(&self) -> bool {
-        self.loading
-            || self.scanning
-            || self.dirty
-            || self.core.history.pending
-            || self.need_rebuild
-            || self.need_sync
+        // No `..`: a new field must say whether the tick does something about it by itself, or
+        // whether another thread changes it (then it belongs in `watch`).
+        let App {
+            loading,
+            scanning,
+            dirty,
+            need_rebuild,
+            need_sync,
+            top_ui,
+            audio,
+            core,
+            // `observe` and `watch` look at these.
+            chans: _,
+            engine: _,
+            last_midi: _,
+            bubbles: _,
+            rest_ui: _,
+            // It asks for a frame with every message.
+            midi: _,
+            // The rest changes by input only, or by the tick for one of the reasons above, or
+            // belongs to a window that asks for its own frames.
+            sess: _,
+            sel: _,
+            cur: _,
+            devsel: _,
+            rename: _,
+            map_mode: _,
+            armed: _,
+            map_ctrls: _,
+            last_save: _,
+            status: _,
+            show_prefs: _,
+            browser: _,
+            whats_new: _,
+            cmds: _,
+            missing_plugins: _,
+            frame_ui: _,
+            mixer_ui: _,
+            strip_ui: _,
+            dev_ui: _,
+            panel_ui: _,
+            browser_ui: _,
+            prefs_ui: _,
+            dialog_ui: _,
+        } = self;
+        *loading
+            || *scanning
+            || *dirty
+            || *need_rebuild
+            || *need_sync
+            || core.tick_waits()
             || ircapture::is_pending()
-            || self.top_ui.monitor.open
-            || self.audio.as_ref().is_some_and(|b| b.ports_retiring())
+            || top_ui.monitor.open
+            || audio.as_ref().is_some_and(|b| b.ports_retiring())
     }
 
     /// After a frame: how long it stands unless something happens, or `None` while the next
@@ -153,9 +214,8 @@ impl App {
         if moved.elapsed() < HOLD || self.tick_waits() || !self.bubbles.settled() {
             return None;
         }
-        let retry = self.server_retry().unwrap_or(HEARTBEAT);
         Some(Rest {
-            wait: HEARTBEAT.min(retry),
+            wait: self.next_poll().unwrap_or(HEARTBEAT).min(HEARTBEAT),
             stirred: self.watch(),
         })
     }
@@ -170,7 +230,17 @@ impl App {
             .zip(&self.rest_ui.loudness)
             .map(|(c, shown)| (c.meter.clone(), *shown))
             .collect();
-        let (cpu, load) = (self.engine.cpu.clone(), self.rest_ui.load);
+        let mut told = Vec::new();
+        for c in &self.chans {
+            device::for_each(&c.live, &mut |d| told.push(Arc::downgrade(d)));
+        }
+        // No `..`: what else the engine publishes must be watched, if it is shown.
+        let EngineHandle {
+            cpu,
+            engine: _,
+            park: _,
+        } = &self.engine;
+        let (cpu, load) = (cpu.clone(), self.rest_ui.load);
         let audio = self.audio.as_ref().map(|b| b.watch());
         #[cfg(target_os = "linux")]
         let programs = self.core.programs.watch();
@@ -180,8 +250,11 @@ impl App {
                 return true;
             }
             strips.iter().any(|(m, shown)| {
-                m.peak.iter().any(|p| strip::meter_shows(p.get())) || strip::lufs_tenths(m.lufs.get()) != *shown
+                // Only the Performance Monitor shows parking, and it never rests.
+                let Meter { peak, lufs, parked: _ } = &**m;
+                peak.iter().any(|p| strip::meter_shows(p.get())) || strip::lufs_tenths(lufs.get()) != *shown
             }) || displays.iter().any(|moved| moved())
+                || told.iter().any(|d| d.upgrade().is_some_and(|d| d.invalid.is_new()))
                 || audio.as_ref().is_some_and(|news| news())
                 || crate::plugin::clap::LATENCY_CHANGED.load(std::sync::atomic::Ordering::Relaxed)
                 || percent(cpu.get()) != load
@@ -192,10 +265,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{DevKind, Live, load};
+    use crate::device::{Live, load};
     use crate::dsp::eq::Band;
-    use crate::model::{BUILTIN_2A, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_VOICE, PluginDesc, Session};
+    use crate::model::{BUILTIN_2A, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_TUNER, BUILTIN_VOICE, PluginDesc, Session};
     use crate::ui::frame::frame;
+
+    type Picture = Vec<egui::epaint::ClippedShape>;
 
     /// A window without a screen, whose frames come every 33 ms of its own clock.
     struct Window {
@@ -230,7 +305,7 @@ mod tests {
         }
 
         /// The picture of the next frame.
-        fn frame(&mut self) -> Vec<egui::epaint::ClippedShape> {
+        fn frame(&mut self) -> Picture {
             self.time += 0.033;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 900.0))),
@@ -246,14 +321,14 @@ mod tests {
         }
 
         /// The next frame, as if nothing had moved for long before it. Its picture and its rest.
-        fn later(&mut self) -> (Vec<egui::epaint::ClippedShape>, Option<Rest>) {
+        fn later(&mut self) -> (Picture, Option<Rest>) {
             self.app.rest_ui.moved = Instant::now().checked_sub(HOLD);
             let picture = self.frame();
             (picture, self.app.rest())
         }
 
         /// Frames until the window rests.
-        fn settle(&mut self) -> (Vec<egui::epaint::ClippedShape>, Rest) {
+        fn settle(&mut self) -> (Picture, Rest) {
             for _ in 0..3000 {
                 if let (picture, Some(rest)) = self.later() {
                     return (picture, rest);
@@ -299,23 +374,21 @@ mod tests {
         w.settle();
     }
 
-    /// From loud sound to silence: whenever the window would rest, the next regular frame shows
-    /// the same picture, or the rest ends before it.
-    fn follow_to_silence(names: &[&str], fader_up: bool, windows: bool) {
+    /// Plays a short burst, then up from silence and down again: whenever the window would rest, the
+    /// next regular frame shows the same picture, or the rest ends before it. Returns whether
+    /// the picture ever moved, and in how many frames it could rest; `None` without a window.
+    fn follow(names: &[&str], fader_up: bool, windows: bool) -> Option<(bool, usize)> {
         let mut w = Window::new(names);
         let devices: Vec<_> = w.app.chans[0]
             .live
             .iter()
             .filter_map(|l| if let Live::Dev(d) = l { Some(d.clone()) } else { None })
             .collect();
-        for d in devices.iter().filter(|_| windows) {
-            match d.kind {
-                DevKind::Eq => w.app.panel_ui.eqs.open(&w.ctx, d),
-                DevKind::Leveler => w.app.panel_ui.levelers.open(&w.ctx, d),
-                _ => {}
+        for d in &devices {
+            let opened = windows && w.app.panel_ui.open_window(&w.ctx, d);
+            if windows && !opened && names.len() == 1 {
+                return None;
             }
-        }
-        for (i, d) in devices.iter().enumerate() {
             if let Some(eq) = d.imp.as_any().downcast_ref::<Eq>() {
                 let mut settings = eq.settings();
                 settings.bands.push(Band {
@@ -327,20 +400,28 @@ mod tests {
                 eq.set_settings(settings);
                 assert!(eq.wait_for_build(Duration::from_secs(10)));
             }
-            w.play(i, 0.5);
         }
-        if fader_up {
-            w.peak(0.0);
-            w.app.chans[0].meter.lufs.set(-12.0);
+        // The first frames lay out the texts and the windows.
+        for _ in 0..3 {
+            w.frame();
         }
-        let loud = w.frame();
-        let mut shown: Option<(Vec<egui::epaint::ClippedShape>, Rest)> = None;
-        let mut rested = 0;
-        for n in 0..250 {
+        let silent = w.frame();
+        let mut shown: Option<(Picture, Rest)> = None;
+        let (mut moved, mut rested) = (false, 0);
+        for n in 0..450 {
+            let level = match n {
+                5 => 0.5,
+                230..280 => [1e-6, 1e-4, 1e-3, 0.05, 0.5][(n - 230) / 10],
+                _ => 0.0,
+            };
             for i in 0..names.len() {
-                w.play(i, 0.0);
+                w.play(i, level);
             }
-            if n == 90 {
+            if fader_up && n == 50 {
+                w.peak(0.0);
+                w.app.chans[0].meter.lufs.set(-12.0);
+            }
+            if n == 150 {
                 w.app.chans[0].meter.lufs.set(f32::NEG_INFINITY);
             }
             let stirred = shown.as_ref().is_some_and(|(_, rest)| (rest.stirred)());
@@ -349,29 +430,86 @@ mod tests {
                 assert!(stirred || picture == before, "{names:?}: frame {n} is missed");
                 rested += 1;
             }
+            moved |= picture != silent;
             shown = rest
                 .filter(|_| w.asked > Duration::from_millis(33))
                 .map(|rest| (picture, rest));
         }
-        assert!(rested > 50, "{names:?}: {rested}");
-        assert!(shown.is_some_and(|(picture, _)| picture != loud), "{names:?}");
+        Some((moved, rested))
     }
-
-    const DISPLAYS: [&str; 4] = [BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A];
 
     #[test]
     fn no_rest_misses_a_change() {
-        follow_to_silence(&DISPLAYS, true, true);
+        let (moved, rested) = follow(&[BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A], true, true).unwrap();
+        assert!(moved && rested > 50, "{rested}");
     }
 
-    /// With the fader down only the device moves. Each alone, so that none hides another.
+    /// With the fader down only the device moves. Each alone, so that none hides another, and all
+    /// there are, so that a new one cannot be forgotten.
     #[test]
     fn no_rest_misses_a_change_of_a_single_device() {
-        for name in DISPLAYS {
-            follow_to_silence(&[name], false, false);
+        let mut moving = Vec::new();
+        for (name, _) in crate::builtin::LIST {
+            for windows in [false, true] {
+                let Some((moved, rested)) = follow(&[name], false, windows) else {
+                    continue;
+                };
+                // The tuner always asks for the regular frames.
+                assert!(rested > 50 || *name == BUILTIN_TUNER, "{name}: {rested}");
+                if moved && !moving.contains(name) {
+                    moving.push(*name);
+                }
+            }
         }
-        follow_to_silence(&[BUILTIN_EQ], false, true);
-        follow_to_silence(&[BUILTIN_2A], false, true);
+        for name in [BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A] {
+            assert!(moving.contains(&name), "the test does not move {name}");
+        }
+    }
+
+    /// Everything that opens over the mixer: it rests with the same picture, or asks for its
+    /// frames itself.
+    #[test]
+    fn open_panels_do_not_move_in_a_rest() {
+        type Open = fn(&mut App);
+        let set: [(&str, Open); 7] = [
+            ("settings", |a| a.show_prefs = true),
+            ("browser", |a| {
+                a.browser = Some(crate::ui::BrowserTarget { strip: 0, chain: None });
+            }),
+            ("news", |a| a.whats_new = true),
+            ("save preset", |a| a.dialog_ui.save = Some("Name".into())),
+            ("map mode", |a| a.map_mode = true),
+            ("rename", |a| a.rename = Some((0, "Name".into()))),
+            ("status", |a| a.status = "Text".into()),
+        ];
+        for (what, open) in set {
+            let mut w = Window::new(&[]);
+            open(&mut w.app);
+            let mut shown: Option<Picture> = None;
+            for n in 0..90 {
+                let (picture, rest) = w.later();
+                if let Some(before) = shown {
+                    assert!(picture == before, "{what}: frame {n} is missed");
+                }
+                shown = (rest.is_some() && w.asked > Duration::from_millis(33)).then_some(picture);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_audio_ends_the_rest() {
+        let mut w = Window::new(&[BUILTIN_2A]);
+        let (_, rest) = w.settle();
+        assert!(!(rest.stirred)());
+        let Live::Dev(d) = &w.app.chans[0].live[0] else {
+            panic!()
+        };
+        d.invalid.blocks.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!((rest.stirred)());
+        w.frame();
+        assert!(w.app.status.contains("invalid audio"));
+        // Told once: it can rest again.
+        assert!(!(w.settle().1.stirred)());
     }
 
     /// The first frame after a rest comes half a second after the one before it.

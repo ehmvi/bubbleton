@@ -48,7 +48,8 @@ impl Measurements {
 
     /// Dynamic gain in dB for each band index. Unused entries are zero.
     pub fn live_gains(&self) -> [f32; MAX_BANDS] {
-        std::array::from_fn(|i| self.live[i].get())
+        // They creep towards their target: in steps too small to see, the display comes to rest.
+        std::array::from_fn(|i| (self.live[i].get() * 256.).round() / 256.)
     }
 
     /// Whether anything the spectrum can show played since [`Self::take_peak_db`].

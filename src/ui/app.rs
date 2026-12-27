@@ -134,6 +134,39 @@ pub struct State {
     pub(super) retired: Vec<u32>,
 }
 
+impl State {
+    /// Work here that only the regular tick finishes.
+    pub(super) fn tick_waits(&self) -> bool {
+        // No `..`: see `App::tick_waits`.
+        let State {
+            history,
+            // `App::loading` and `App::scanning` are set while there is one.
+            pending: _,
+            loader: _,
+            scan: _,
+            // `App::next_poll` times it.
+            no_server: _,
+            // `App::watch` looks at the worker.
+            programs: _,
+            // Tried again after `SAVE_RETRY`, far longer than a rest.
+            save_error: _,
+            clipboard: _,
+            ticks: _,
+            epoch: _,
+            extra: _,
+            ctx: _,
+            #[cfg(target_os = "linux")]
+                trouble: _,
+            #[cfg(target_os = "linux")]
+                buffer: _,
+            session_path: _,
+            notice: _,
+            retired: _,
+        } = self;
+        history.pending
+    }
+}
+
 /// What to say when `now` samples run instead of the `chosen` ones.
 #[cfg(target_os = "linux")]
 fn buffer_note(chosen: usize, now: usize) -> Option<String> {
@@ -584,10 +617,16 @@ impl App {
         }
     }
 
-    /// Time until the audio server is looked for again, if one is missing.
-    pub(super) fn server_retry(&self) -> Option<Duration> {
-        let looked = self.core.no_server.filter(|_| self.audio.is_none())?;
-        Some(super::rest::SERVER_RETRY.saturating_sub(looked.elapsed()))
+    /// Time until the tick next looks for something nobody tells it about: a missing audio
+    /// server, and on macOS the devices that came or went.
+    pub(super) fn next_poll(&self) -> Option<Duration> {
+        match &self.audio {
+            None => Some(super::rest::SERVER_RETRY.saturating_sub(self.core.no_server?.elapsed())),
+            #[cfg(target_os = "macos")]
+            Some(b) => Some(b.next_poll()),
+            #[cfg(not(target_os = "macos"))]
+            Some(_) => None,
+        }
     }
 
     /// Tells when a plugin's process ended, and when the plugin runs again.

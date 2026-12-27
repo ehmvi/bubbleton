@@ -895,6 +895,9 @@ fn crash_warning(ui: &egui::Ui, id: Id, tile: Rect, dev: &DeviceRef, what: &str)
 
 fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v: &DevView) {
     let t = style::theme();
+    if let Body::Plugin(dev) | Body::Builtin(dev) = &v.body {
+        app.rest_ui.shows(dev);
+    }
     let mut area = f;
     if let Body::Plugin(dev) | Body::Builtin(dev) = &v.body
         && (matches!(v.body, Body::Plugin(_)) || dev.kind == DevKind::Eq)
@@ -951,10 +954,10 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
         }
         Body::Builtin(dev) => {
             if dev.kind == DevKind::Eq && body.clicked() && ui.input(|i| !i.modifiers.shift && !i.modifiers.command) {
-                app.panel_ui.eqs.open(ui.ctx(), dev);
+                app.panel_ui.open_window(ui.ctx(), dev);
             }
             if dev.kind == DevKind::Leveler && body.on_hover_text("Click for a bigger window").clicked() {
-                app.panel_ui.levelers.open(ui.ctx(), dev);
+                app.panel_ui.open_window(ui.ctx(), dev);
             }
             let mut bui = ui.new_child(UiBuilder::new().id_salt(id.with("panel")).max_rect(f));
             // In the shorter, scrolling row the last gate meter reaches the tile's bottom edge.

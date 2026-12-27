@@ -383,6 +383,15 @@ impl Backend {
         move || restart.load(Ordering::Relaxed)
     }
 
+    /// Time until [`Self::restart_wanted`] or [`Self::midi_changed`] looks again.
+    pub fn next_poll(&self) -> Duration {
+        let mut last = self.last_poll.get();
+        if !self.wanted_midi.is_empty() {
+            last = last.min(self.midi_poll.get());
+        }
+        Duration::from_secs(1).saturating_sub(last.elapsed())
+    }
+
     /// No ports are kept for the callback here.
     pub fn ports_retiring(&self) -> bool {
         false
