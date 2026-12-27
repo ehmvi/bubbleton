@@ -212,8 +212,8 @@ fn clap_child_recovers_and_caches_all_descriptors() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Four real children probe at once, with nothing inherited but their pipes, and the scanning
-/// program killed in the middle of it takes them all with it.
+/// Four real children probe at once, started without `fork` and with nothing inherited but their
+/// pipes, and the scanning program killed in the middle of it takes them all with it.
 #[cfg(target_os = "linux")]
 #[test]
 fn children_inherit_nothing_and_die_with_the_program() {
@@ -227,14 +227,26 @@ fn children_inherit_nothing_and_die_with_the_program() {
         let leak = std::fs::File::create(dir.join("leak")).unwrap().into_raw_fd();
         // SAFETY: a plain call on our own descriptor.
         assert_eq!(unsafe { libc::fcntl(leak, libc::F_SETFD, 0) }, 0);
+        // `fork` stops the mixer's audio for milliseconds, `posix_spawn` does not. Only `fork` runs
+        // this handler, on the thread that calls it.
+        extern "C" fn forking() {
+            if let Some(dir) = std::env::var_os(DIR) {
+                let _ = std::fs::write(Path::new(&dir).join("forked"), "");
+            }
+        }
+        // SAFETY: the handler is a plain function, which may do anything before the fork.
+        assert_eq!(unsafe { libc::pthread_atfork(Some(forking), None, None) }, 0);
         scan::scan_report(
-            &[dir.display().to_string()],
+            &[dir.join("clap").display().to_string()],
             Some(&bubbleton()),
             &dir.join("cache.json"),
         );
         return;
     }
     let dir = tmp_dir("quit");
+    // Each module is a family of its own in here.
+    let modules = dir.join("clap");
+    std::fs::create_dir(&modules).unwrap();
     let source = dir.join("hang.c");
     std::fs::write(
         &source,
@@ -260,7 +272,7 @@ fn children_inherit_nothing_and_die_with_the_program() {
     .unwrap();
     let compiled = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .args(["-shared", "-fPIC", "-o"])
-        .arg(dir.join("0.clap"))
+        .arg(modules.join("0.clap"))
         .arg(source)
         .status();
     if compiled
@@ -272,7 +284,7 @@ fn children_inherit_nothing_and_die_with_the_program() {
     }
     assert!(compiled.unwrap().success());
     for i in 1..8 {
-        std::fs::copy(dir.join("0.clap"), dir.join(format!("{i}.clap"))).unwrap();
+        std::fs::copy(modules.join("0.clap"), modules.join(format!("{i}.clap"))).unwrap();
     }
     let mut program = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "children_inherit_nothing_and_die_with_the_program"])
@@ -288,7 +300,7 @@ fn children_inherit_nothing_and_die_with_the_program() {
         done()
     };
     let pids = || -> Vec<String> {
-        let names = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+        let names = std::fs::read_dir(&modules).unwrap().flatten().map(|e| e.file_name());
         names
             .filter_map(|n| Some(n.to_str()?.strip_suffix(".pid")?.rsplit('.').next()?.to_owned()))
             .collect()
@@ -304,6 +316,7 @@ fn children_inherit_nothing_and_die_with_the_program() {
     program.wait().unwrap();
     assert!(started && children.len() == 4, "{children:?}");
     assert!(!leaked);
+    assert!(!dir.join("forked").exists(), "a child was started by fork");
     for pid in &children {
         let stat = format!("/proc/{pid}/stat");
         let gone = || std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "));

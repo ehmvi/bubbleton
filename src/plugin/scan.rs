@@ -3,15 +3,15 @@
 //! loses only the current module, and the next scan retries all failures.
 use crate::model::Entry;
 use crate::persist::{self, ScanCache};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Hidden first argument: `bubbleton --probe-vst3 <bundle>` probes one bundle and exits. Handled
@@ -23,6 +23,8 @@ pub const SCAN_ARG: &str = "--scan-modules";
 /// Per-module deadline, independent of previous modules in this child.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 const MODULES_PER_CHILD: usize = 40;
+/// A module past its deadline whose child did next to nothing for this part of it hangs.
+const QUIET: u32 = 12;
 /// Most probe children at once.
 const MAX_CHILDREN: usize = 4;
 
@@ -376,11 +378,26 @@ impl Drop for ProbeChild {
 }
 
 impl ProbeChild {
-    fn request(&mut self, path: &str, deadline: Duration) -> Option<Vec<Entry>> {
+    /// Waits for `deadline`, and longer for a child that is at work and was slowed down by others:
+    /// until its fair share of the time reaches `deadline` too. So a scan with several children
+    /// gives up no module that one child would have found, and never waits longer than that one.
+    fn request(&mut self, path: &str, deadline: Duration, fair: &dyn Fn() -> Duration) -> Option<Vec<Entry>> {
         self.remaining -= 1;
         let end = Instant::now() + deadline;
+        let quiet = deadline / QUIET;
+        let group = self.child.id();
+        let mut before: Option<Work> = None;
+        let mut more = || {
+            let now = Work::of(group);
+            let Some(before) = before.replace(now) else {
+                return Some(end);
+            };
+            let left = deadline.saturating_sub(fair());
+            (now.much_since(before, quiet) && !left.is_zero())
+                .then(|| Instant::now() + left.min(quiet).max(Duration::from_millis(1)))
+        };
         writeln!(self.child.stdin.as_mut()?, "{path}").ok()?;
-        let answer = read_until(self.child.stdout.as_mut()?, end, true)?;
+        let answer = read_until(self.child.stdout.as_mut()?, end - quiet, true, &mut more)?;
         let entries = serde_json::from_slice::<Option<Vec<Entry>>>(&answer)
             .ok()?
             .unwrap_or_default();
@@ -395,28 +412,99 @@ impl ProbeChild {
     }
 }
 
-/// Probes `paths` with up to `cmd.children` children at once. One answer per path, in the same
-/// order; empty for a module that failed.
+/// Modules that may share files, by the best guess from the path alone: the vendor's folder below
+/// the plugin folder (`~/.vst3/Vendor/Plugin.vst3`), or the plugin itself when it lies directly in
+/// there. Outside the usual plugin folders it is the folder the module is in. The Windows plugins
+/// of yabridge share a Wine prefix.
+fn family(path: &str) -> String {
+    let path = path.to_lowercase();
+    let mut folders: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let file = folders.pop().unwrap_or_default();
+    if folders.contains(&"yabridge") {
+        return "yabridge".into();
+    }
+    let is_root = |p: &&str| matches!(p.trim_start_matches('.'), "clap" | "vst" | "vst3" | "lxvst");
+    let vendor = match folders.iter().rposition(is_root) {
+        Some(root) => folders.get(root + 1),
+        None => folders.last(),
+    };
+    // The CLAP and the VST3 of one plugin are one family too.
+    vendor
+        .map_or_else(|| file.rsplit_once('.').map_or(file, |(stem, _)| stem), |v| v)
+        .into()
+}
+
+/// What the scan threads share.
+struct Queue<'a> {
+    /// Modules still to be probed.
+    waiting: Vec<usize>,
+    /// Families being probed, one module each.
+    busy: Vec<&'a str>,
+    /// Time so far, divided between the modules being probed: what each would have had alone, if
+    /// they slowed each other down as much as they can.
+    fair: Duration,
+    since: Instant,
+    answers: Vec<Vec<Entry>>,
+    /// Modules that failed before their deadline.
+    again: Vec<usize>,
+}
+
+impl Queue<'_> {
+    /// To be called before `busy` changes.
+    fn fair(&mut self) -> Duration {
+        let now = Instant::now();
+        self.fair += (now - self.since) / self.busy.len().max(1) as u32;
+        self.since = now;
+        self.fair
+    }
+}
+
+/// Probes `paths` with up to `cmd.children` children at once, never two modules of one family.
+/// One answer per path, in the same order; empty for a module that failed.
 fn probe_all(cmd: &ProbeCommand, paths: &[String]) -> Vec<Vec<Entry>> {
-    let workers = cmd.children.clamp(1, paths.len().max(1));
-    // Neighbours in a folder are often one vendor's, sharing licence files or a Wine prefix. Hand
-    // out modules from `workers` distant places in turn, so that they rarely start together.
+    let families: Vec<String> = paths.iter().map(|p| family(p)).collect();
+    let distinct = families.iter().collect::<HashSet<_>>().len();
+    let workers = cmd.children.min(distinct).max(1);
+    // Neighbours in a folder are often one vendor's even without a folder of their own. Hand out
+    // modules from `workers` distant places in turn, so that they rarely start together.
     let stride = paths.len().div_ceil(workers).max(1);
-    let order: Vec<usize> = (0..stride)
-        .flat_map(|first| (first..paths.len()).step_by(stride))
-        .collect();
-    let next = AtomicUsize::new(0);
-    let answers = Mutex::new(vec![vec![]; paths.len()]);
-    let again = Mutex::new(vec![]);
+    let queue = Mutex::new(Queue {
+        waiting: (0..stride)
+            .flat_map(|first| (first..paths.len()).step_by(stride))
+            .collect(),
+        busy: vec![],
+        fair: Duration::ZERO,
+        since: Instant::now(),
+        answers: vec![vec![]; paths.len()],
+        again: vec![],
+    });
+    let freed = Condvar::new();
     let work = || {
         let mut child = None;
-        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let mut q = queue.lock();
+        while !q.waiting.is_empty() {
+            let free = q.waiting.iter().position(|&i| !q.busy.contains(&&*families[i]));
+            let Some(at) = free else {
+                freed.wait(&mut q);
+                continue;
+            };
+            let i = q.waiting.remove(at);
+            let from = q.fair();
+            q.busy.push(&families[i]);
+            drop(q);
             let start = Instant::now();
-            let entries = probe_one(&mut child, cmd, &paths[i]);
+            let fair = || queue.lock().fair() - from;
+            // A panic must not leave the family busy, with other threads waiting for it.
+            let probe = AssertUnwindSafe(|| probe_one(&mut child, cmd, &paths[i], &fair));
+            let entries = catch_unwind(probe).unwrap_or_default();
+            q = queue.lock();
+            q.fair();
+            q.busy.retain(|f| *f != families[i]);
+            freed.notify_all();
             if entries.is_empty() && start.elapsed() < cmd.deadline {
-                again.lock().push(i);
+                q.again.push(i);
             }
-            answers.lock()[i] = entries;
+            q.answers[i] = entries;
         }
     };
     std::thread::scope(|s| {
@@ -426,32 +514,44 @@ fn probe_all(cmd: &ProbeCommand, paths: &[String]) -> Vec<Vec<Entry>> {
         }
         work();
     });
-    let mut answers = answers.into_inner();
+    let Queue {
+        mut answers, mut again, ..
+    } = queue.into_inner();
     if workers > 1 {
         // A module may only have failed because another one was starting. Ask again with nothing
         // else running, but not after a timeout, which would cost another minute.
         let mut child = None;
-        let mut again = again.into_inner();
         again.sort_unstable();
         for i in again {
-            answers[i] = probe_one(&mut child, cmd, &paths[i]);
+            answers[i] = probe_one(&mut child, cmd, &paths[i], &|| Duration::MAX);
         }
     }
     answers
 }
 
-fn probe_one(child: &mut Option<ProbeChild>, cmd: &ProbeCommand, path: &str) -> Vec<Entry> {
+/// `fair` is the time the module has had, less what others may have taken from it.
+fn probe_one(
+    child: &mut Option<ProbeChild>,
+    cmd: &ProbeCommand,
+    path: &str,
+    fair: &dyn Fn() -> Duration,
+) -> Vec<Entry> {
     if !module_path(Path::new(path)).is_file() {
         return vec![];
     }
     if cmd.args.last().is_some_and(|arg| arg == SCAN_ARG) {
-        probe_next(child, cmd, path)
+        probe_next(child, cmd, path, fair)
     } else {
         probe_in_child(cmd, path).unwrap_or_default()
     }
 }
 
-fn probe_next(slot: &mut Option<ProbeChild>, cmd: &ProbeCommand, path: &str) -> Vec<Entry> {
+fn probe_next(
+    slot: &mut Option<ProbeChild>,
+    cmd: &ProbeCommand,
+    path: &str,
+    fair: &dyn Fn() -> Duration,
+) -> Vec<Entry> {
     if path.contains(['\n', '\r']) {
         return vec![];
     }
@@ -463,7 +563,7 @@ fn probe_next(slot: &mut Option<ProbeChild>, cmd: &ProbeCommand, path: &str) -> 
         });
     }
     let Some(child) = slot else { return vec![] };
-    let answer = child.request(path, cmd.deadline);
+    let answer = child.request(path, cmd.deadline, fair);
     if answer.is_none() || child.remaining == 0 {
         *slot = None;
     }
@@ -475,7 +575,10 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
     let mut child = spawn(cmd, Some(bundle))?;
     let end = Instant::now() + cmd.deadline;
     let pid = child.id() as libc::pid_t;
-    let answer = child.stdout.as_mut().and_then(|out| read_until(out, end, false));
+    let answer = child
+        .stdout
+        .as_mut()
+        .and_then(|out| read_until(out, end, false, &mut || None));
     let exited = answer.is_some() && exited_by(pid, end);
     // SAFETY: plain syscall; the child is not reaped yet, so its pid (= the group id) is not
     // reused.
@@ -487,12 +590,62 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
     Ok(parse_answer(&answer.unwrap_or_default(), bundle).unwrap_or_default())
 }
 
-/// Poll to a fixed deadline without a reader thread left behind after a crash.
-fn read_until(out: &mut std::process::ChildStdout, end: Instant, one_line: bool) -> Option<Vec<u8>> {
+/// What the processes of a group have done so far.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    cpu: Duration,
+    /// Grows with everything read from disk, swap included.
+    disk: u64,
+}
+
+impl Work {
+    /// Nothing on macOS, where a child never has company that could slow it down.
+    fn of(group: u32) -> Work {
+        let mut work = Work::default();
+        if cfg!(target_os = "macos") {
+            return work;
+        }
+        // SAFETY: a plain call.
+        let tick = 1.0 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(stat) = std::fs::read_to_string(process.path().join("stat")) else {
+                continue;
+            };
+            // After the name, which may hold anything: state, parent, group, ... (proc_pid_stat(5)).
+            let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or_default().split_whitespace().collect();
+            let field = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+            if field(2) != u64::from(group) {
+                continue;
+            }
+            work.cpu += Duration::from_secs_f64((field(11) + field(12)) as f64 * tick);
+            let io = std::fs::read_to_string(process.path().join("io")).unwrap_or_default();
+            let read = io.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.parse().ok());
+            work.disk += field(9) + read.unwrap_or(0);
+        }
+        work
+    }
+
+    /// Whether this is more than the housekeeping of a plugin that hangs.
+    fn much_since(self, before: Work, time: Duration) -> bool {
+        self.disk > before.disk || self.cpu.saturating_sub(before.cpu) > time / 20
+    }
+}
+
+/// Poll to a deadline without a reader thread left behind after a crash. At the deadline, `more`
+/// may name another one.
+fn read_until(
+    out: &mut std::process::ChildStdout,
+    mut end: Instant,
+    one_line: bool,
+    more: &mut dyn FnMut() -> Option<Instant>,
+) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let left = end.checked_duration_since(Instant::now())?;
+        let Some(left) = end.checked_duration_since(Instant::now()) else {
+            end = more()?;
+            continue;
+        };
         let mut pfd = libc::pollfd {
             fd: out.as_raw_fd(),
             events: libc::POLLIN,
@@ -1245,19 +1398,20 @@ esac"#,
             Duration::from_secs(2),
         );
         cmd.args.push(SCAN_ARG.into());
+        let alone = &|| Duration::MAX;
         let mut slot = None;
         for _ in 0..40 {
-            assert!(probe_next(&mut slot, &cmd, "empty").is_empty());
+            assert!(probe_next(&mut slot, &cmd, "empty", alone).is_empty());
         }
         assert!(slot.is_none());
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
         cmd.deadline = Duration::from_millis(300);
         let start = Instant::now();
-        assert!(probe_next(&mut slot, &cmd, "hang").is_empty());
+        assert!(probe_next(&mut slot, &cmd, "hang", alone).is_empty());
         assert!(start.elapsed() >= Duration::from_millis(285));
         assert!(slot.is_none());
         cmd.deadline = Duration::from_secs(2);
-        probe_next(&mut slot, &cmd, "next");
+        probe_next(&mut slot, &cmd, "next", alone);
         assert!(slot.is_some());
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
         drop(slot);
@@ -1307,7 +1461,7 @@ done"#,
     #[cfg(target_os = "linux")]
     fn several_children_give_what_one_gives() {
         let d = tmp_dir("several");
-        let p = d.join("plugins");
+        let p = d.join("vst3");
         let bad = [7, 40, 41];
         for i in 0..100 {
             let stem = if bad.contains(&i) { "Bad" } else { "Good" };
@@ -1330,8 +1484,8 @@ done"#,
         let one = run(1, "");
         assert_eq!(one.0.entries.len(), 97);
         assert_eq!(one.0.failed.len(), 3);
-        // The first module waits until three more are being probed.
-        let four = run(4, "P00Good) while [ $(live) -lt 4 ]; do sleep 0.01; done;;");
+        // The good modules wait until four children have started.
+        let four = run(4, "*) while [ $(wc -l < pids) -lt 4 ]; do sleep 0.01; done;;");
         assert_eq!((&four.0, &four.1), (&one.0, &one.1));
         // Only the crash and the bad answer are asked for again, not the hung module.
         let times = |stem: &str| four.2.iter().filter(|n| *n == stem).count();
@@ -1346,10 +1500,10 @@ done"#,
     fn children_are_bounded() {
         let d = tmp_dir("bounded");
         for i in 0..30 {
-            bundle(&d.join("plugins"), &format!("P{i:02}"), b"x");
+            bundle(&d.join("vst3"), &format!("P{i:02}"), b"x");
         }
         let cmd = streaming(&d, "*) sleep 0.02;;", Duration::from_secs(30), 3);
-        let dirs = vec![d.join("plugins").to_string_lossy().into_owned()];
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
         assert_eq!(scan_report(&dirs, Some(&cmd), &d.join("cache.json")).entries.len(), 30);
         let together = fs::read_to_string(d.join("together")).unwrap();
         let most = together.lines().map(|l| l.parse::<usize>().unwrap()).max();
@@ -1363,7 +1517,7 @@ done"#,
     fn a_module_that_needs_to_be_alone_is_found() {
         let d = tmp_dir("alone");
         for stem in ["A", "B", "C", "D"] {
-            bundle(&d.join("plugins"), stem, b"x");
+            bundle(&d.join("vst3"), stem, b"x");
         }
         // A waits for company, then fails because of it.
         let cases = r#"A) if [ $(grep -c '^A$' log) = 1 ]; then
@@ -1371,10 +1525,74 @@ done"#,
     elif [ $(live) -gt 1 ]; then answer=null; fi;;
 *) if [ $(grep -c '^A$' log) -lt 2 ]; then while ! grep -q '^A$' log; do sleep 0.01; done; sleep 0.1; fi;;"#;
         let cmd = streaming(&d, cases, Duration::from_secs(30), 2);
-        let dirs = vec![d.join("plugins").to_string_lossy().into_owned()];
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
         let report = scan_report(&dirs, Some(&cmd), &d.join("cache.json"));
         assert_eq!(report.status(), "Found 4 plugins");
         assert_eq!(fs::read_to_string(d.join("log")).unwrap().lines().count(), 5);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn modules_that_may_share_files_are_one_family() {
+        for (path, name) in [
+            ("/home/a/.vst3/Acme/Comp.vst3", "acme"),
+            ("/home/a/.clap/ACME/Sub/Verb.clap", "acme"),
+            ("/usr/lib/clap/ZamEQ2.clap", "zameq2"),
+            ("/usr/lib/vst3/ZamEQ2.vst3", "zameq2"),
+            ("/home/a/.vst3/yabridge/Acme/Comp.vst3", "yabridge"),
+            ("/home/a/.clap/yabridge/Other.clap", "yabridge"),
+            ("/opt/tools/Some Synth.vst3", "tools"),
+            ("Loose.clap", "loose"),
+            ("", ""),
+        ] {
+            assert_eq!(family(path), name, "{path}");
+        }
+    }
+
+    /// Windows plugins share a Wine prefix, and a vendor's folder its licence files: one at a
+    /// time, while the others go on.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn one_family_is_never_probed_twice_at_once() {
+        let d = tmp_dir("family");
+        for i in 0..12 {
+            bundle(&d.join("vst3/yabridge"), &format!("Win{i:02}"), b"x");
+            bundle(&d.join("vst3/Acme"), &format!("Acme{i:02}"), b"x");
+            bundle(&d.join("vst3"), &format!("P{i:02}"), b"x");
+        }
+        let cases = r#"Win*) set -- live/Win*; echo $# >> family; sleep 0.02;;
+Acme*) set -- live/Acme*; echo $# >> family; sleep 0.02;;
+*) sleep 0.02;;"#;
+        let cmd = streaming(&d, cases, Duration::from_secs(30), 4);
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
+        assert_eq!(scan_report(&dirs, Some(&cmd), &d.join("cache.json")).entries.len(), 36);
+        let most = |file| {
+            let text = fs::read_to_string(d.join(file)).unwrap();
+            text.lines().map(|l| l.parse::<usize>().unwrap()).max()
+        };
+        assert_eq!(most("family"), Some(1));
+        assert!(most("together") > Some(2));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Of two modules past the deadline, the one at work gets the time its neighbour may have
+    /// taken from it. The one that does nothing is given up at once.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_module_slowed_by_others_gets_more_time() {
+        let d = tmp_dir("slowed");
+        for stem in ["Hang", "Slow"] {
+            bundle(&d.join("vst3"), stem, b"x");
+        }
+        let cases = r#"Hang) echo $$ > hang; exec sleep 1000;;
+Slow) while [ ! -s hang ]; do :; done; read -r pid < hang; while kill -0 $pid 2>/dev/null; do :; done
+    read -r now _ < /proc/uptime; end=$((${now%.*} + 2))
+    while [ ${now%.*} -lt $end ]; do read -r now _ < /proc/uptime; done;;"#;
+        let cmd = streaming(&d, cases, Duration::from_secs(6), 2);
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
+        let report = scan_report(&dirs, Some(&cmd), &d.join("cache.json"));
+        let found: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(found, ["Slow"]);
         let _ = fs::remove_dir_all(&d);
     }
 
