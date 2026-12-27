@@ -14,6 +14,8 @@ What changed in each version of Bubbleton. The format follows
 
 - With Bubbleton in the tray, a track switched on by MIDI gets its effects right away. Until now the
   unprocessed microphone could be heard for up to a second.
+- On Linux, a plugin that crashes or freezes again after running well for 10 minutes is started again.
+  Until now it was only started again once, and a crash hours later left it bypassed.
 
 ## [0.5.3] - 2026-12-27
 
