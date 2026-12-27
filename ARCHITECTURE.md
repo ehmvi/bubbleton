@@ -242,7 +242,8 @@ Shared state between threads:
       nothing.
     - Other devices that go on are prepared again on the loader thread, which clears their delays,
       and their strip waits only for those it does not have.
-    - The window waits at most 50 ms for the states of all plugins together. One that is late,
+    - The window waits at most 50 ms for the states of all plugins together (on macOS, where they
+      are read on its own thread, no further plugin is asked after that). One that is late,
       crashed before or is known not to answer is loaded again.
 
 ## 3. Rules for changes

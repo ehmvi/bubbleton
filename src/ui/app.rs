@@ -3780,21 +3780,26 @@ mod tests {
     }
 
     /// A plugin in trouble never goes on, and one that hangs holds up nothing but its own wait.
+    /// On macOS plugins run on the window's own thread: one that hangs there has stopped the
+    /// window already, so that part is for Linux.
     #[test]
     fn a_preset_loads_plugins_in_trouble_again() {
+        let hangs = cfg!(target_os = "linux");
         let mut app = default_app();
         let strips = || preset(vec![track(1, ["a", "b", "c", "d"].map(|k| echo(k, 50)).into())]);
         switch(&mut app, strips());
         let before = devices(&mut app);
-        as_echo(&before[0].1).hangs.store(true, Ordering::Relaxed);
+        as_echo(&before[0].1).hangs.store(hangs, Ordering::Relaxed);
         as_echo(&before[1].1).crashed.store(true, Ordering::Relaxed);
         before[2].1.invalid.blocks.store(1, Ordering::Relaxed);
         switch(&mut app, strips());
-        assert!(
+        assert_eq!(
             as_echo(&before[0].1).hangs.load(Ordering::Relaxed),
+            hangs,
             "waited for the hung one"
         );
-        assert_eq!(kept(&before, &devices(&mut app)), [false, false, false, true]);
+        // Without the hang the first is as sound as the last.
+        assert_eq!(kept(&before, &devices(&mut app)), [!hangs, false, false, true]);
     }
 
     /// The output of the next `blocks` blocks of the engine as the app left it.
