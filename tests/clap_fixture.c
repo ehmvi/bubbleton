@@ -274,7 +274,7 @@ static const Plugin *create(const Factory *f, const Host *h, const char *id) {
 // first, then the place, so a fault starts at an exact block. A copy named "HostileSynth" is
 // an instrument (no input, a steady tone). The effect halves its input, 64 samples late.
 enum { P_NONE, P_PROCESS, P_MAIN, P_EDITOR, P_LOAD, P_THREAD, P_STATE, P_ACTIVATE, P_RESET };
-enum { F_NONE, F_SEGV, F_ABORT, F_EXIT, F_HEAP, F_LOOP, F_SLOW, F_BLOCK };
+enum { F_NONE, F_SEGV, F_ABORT, F_EXIT, F_HEAP, F_LOOP, F_SLOW, F_BLOCK, F_LATE };
 enum { DELAY = 64 };
 static volatile uint32_t *hostile;
 static bool hostile_synth, shown;
@@ -305,6 +305,7 @@ static void fault(uint32_t place) {
       case F_LOOP: for (volatile unsigned i = 0;; i++) {}
       case F_SLOW: usleep(20000); break;
       case F_BLOCK: for (;;) pause();
+      case F_LATE: usleep(1700000); break;
     }
 }
 static void *own_thread(void *arg) {
