@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The RL-EQ uses much less CPU in Linear Phase mode, and dragging a band no longer causes CPU peaks
+  that could interrupt the sound at high sample rates.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed
