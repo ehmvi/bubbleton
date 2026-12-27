@@ -8,6 +8,11 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
+- The RL-EQ uses much less CPU in Linear Phase mode, and dragging a band no longer causes CPU peaks
+  that could interrupt the sound at high sample rates.
+- Tracks that play nothing use less CPU.
+- On Linux, scanning plugins no longer makes the sound drop out, and finds them up to four times
+  faster.
 - Editing a mixer with many tracks uses less CPU.
 
 ## [0.5.1] - 2026-12-26

@@ -52,12 +52,17 @@ Shared state between threads:
   an edit only commits the settings and the latency, so a drag frame never waits for a
   Linear Phase build. The audio thread tries to swap the newest plan at a block boundary,
   leaving old buffers for the builder to drop.
-  Both sides of the linear-phase crossfade read the same input history. The UI computes
+  A new linear-phase kernel first builds its FFT blocks, spread over 128 samples, while the
+  old one plays on; its crossfade starts 128 to 255 samples after the pickup, during a drag
+  right as the last one ends, and the audio latency does not change. Both sides of the crossfade read the same input history. The UI computes
   spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
 - `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet
   frames at both ends of the chain before the fader. After 30 seconds it skips the chain
   and feeds zeros to the sidechain histories. Audio, MIDI events, held notes and
   `Processor::is_busy` (learning or capturing) keep the chain running.
+  A strip whose audio is exactly zero at the input or after its chain, parked or not, also skips
+  the fader, the K-weighting filters (once their tail is gone) and summing. The result is the same
+  to the last bit: `RtStrip::zeros` tells the next bus that zeros were left out of its sum.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
 
@@ -159,9 +164,16 @@ Shared state between threads:
       the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
-    - VST3 and CLAP share a probe child (`bubbleton --scan-modules`). It is replaced after
-      40 modules, a crash or a 60-second timeout per module. Only successful results are
-      cached. The one-shot `--probe-vst3` command remains available for diagnostics;
+    - VST3 and CLAP modules are probed in children (`bubbleton --scan-modules`), on Linux up to
+      four at once but no more than half the processors, on macOS one. Two modules of one vendor
+      folder, or the CLAP and VST3 of one plugin, are never probed at the same time, and yabridge's
+      Windows plugins take turns, since they share a Wine prefix. A child is replaced after 40
+      modules, a crash or a 60-second timeout per module. A module still at work by then gets back
+      the time others may have taken from it; one that does nothing is given up. What failed next
+      to others, except by timeout, is probed once more alone. Children start by `posix_spawn`,
+      never `fork`, which would stall the audio. Results are merged in folder order, and only
+      successful ones are cached. A scan started during another waits for it. The one-shot
+      `--probe-vst3` command remains available for diagnostics;
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
       read as 0; non-finite samples never reach an output; a gain chunk counts only with a gain
