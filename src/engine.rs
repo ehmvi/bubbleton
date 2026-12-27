@@ -187,7 +187,8 @@ impl EngineHandle {
         let Some(s) = engine.b.strips.iter().find(|s| s.id == id) else {
             return false;
         };
-        let sounds = s.playing || s.cur != [0.0; 2] || s.cur_send.iter().any(|&g| g != 0.0);
+        // One that is still on here may play its first block before it hears that it is off.
+        let sounds = s.playing || s.alive();
         let chain_sounds = |(slot, chain)| match s.slots.get::<usize>(slot) {
             Some(RtSlot::Rack { enabled: true, chains }) => chains
                 .get::<usize>(chain)
@@ -4105,6 +4106,18 @@ mod tests {
         assert!(before[0][0] > 0.2);
         e.replace(Engine::build(next, SR, 64), &[(1, 1), (2, 2)]);
         assert_eq!(run(&mut e, &[0.25, 0.25], 2, 64, &[]), before);
+    }
+
+    /// A strip switched off before its first block may still play that block: its devices stay.
+    #[test]
+    fn a_strip_that_did_not_play_yet_may_still_fade_out() {
+        let h = EngineHandle::new();
+        let mut cfgs = vec![track(1), master(2)];
+        h.rebuild(copies(&cfgs), SR, 64);
+        assert!(h.fades_out(1, None));
+        cfgs[0].active = false;
+        assert!(h.sync(&cfgs));
+        assert!(!h.fades_out(1, None));
     }
 
     /// A waiting Group, Return or Master holds back what goes through it, and only that.

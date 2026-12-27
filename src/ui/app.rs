@@ -792,6 +792,7 @@ impl App {
                                 // The tick after the next block unloads it.
                                 let off = if active { Some((at, c)) } else { None };
                                 if fades(off) {
+                                    self.need_sync = true;
                                     continue;
                                 }
                             }
@@ -814,6 +815,7 @@ impl App {
                     };
                     let wanted = device::should_load(active, desc.enabled, true, true);
                     if !wanted && dev.is_some() && desc.enabled && fades(None) {
+                        self.need_sync = true;
                         continue;
                     }
                     if let Some(next) = sync_device(desc, dev, wanted, rate, missing, &mut failed, &mut defer) {
@@ -2387,6 +2389,8 @@ mod tests {
             drop(live);
             app.chans[0].s.plugins[0].enabled = !off;
             app.chans[0].s.active = off;
+            app.tick();
+            // The first tick tells the engine, which could still have played the strip.
             app.tick();
             assert!(matches!(app.chans[0].live[0], Live::Unloaded));
             assert_eq!(app.chans[0].s.plugins[0].state, state);
