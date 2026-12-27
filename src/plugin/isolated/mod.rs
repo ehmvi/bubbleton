@@ -929,3 +929,43 @@ fn start_process() -> std::io::Result<Arc<Process>> {
         sent_at: AtomicU64::new(0),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was changed in a plugin's window is read once it closes, whether or not the plugin
+    /// tells of it.
+    #[test]
+    fn closing_the_window_counts_as_an_edit() {
+        // There is no program to start in a unit test: the device has no process, and gets one
+        // that never ran.
+        let desc = PluginDesc::builtin("/missing/fx.clap", "Fx");
+        let dev = load(&desc, DevKind::Clap, 48000.0, 256).unwrap();
+        let shared = &dev.imp.as_any().downcast_ref::<Isolated>().unwrap().0;
+        let (map, memory) = Map::create().unwrap();
+        let process = Arc::new(Process {
+            pid: 0,
+            map,
+            socket: UnixStream::pair().unwrap().0,
+            writing: Mutex::new(()),
+            calls: Mutex::default(),
+            loaded: AtomicBool::new(true),
+            pidfd: memory,
+            dead: AtomicBool::new(true),
+            end: Mutex::default(),
+            // It is never signalled.
+            gone: AtomicBool::new(true),
+            sent: AtomicU32::new(0),
+            sent_at: AtomicU64::new(0),
+        });
+        *shared.process.lock() = Some(Arc::clone(&process));
+        for (open, edited) in [(0, false), (1, false), (1, false), (0, true)] {
+            process.map.editor_open.store(open, Relaxed);
+            poll();
+            assert_eq!((dev.imp.editor_open(), dev.imp.edited()), (open != 0, edited));
+        }
+        dev.imp.state();
+        *shared.process.lock() = None;
+    }
+}

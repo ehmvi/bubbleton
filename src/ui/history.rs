@@ -292,8 +292,10 @@ impl Entry {
     fn restore(mut self, app: &mut App, pool: &HashMap<u64, DeviceRef>, redo: bool) {
         if let Some(rx) = self.reading.take() {
             let mut states = HashMap::new();
+            // A plugin may first have to answer an autosave that asked before.
+            let wait = STATE_WAIT * (1 + u32::from(app.reading_states()));
             // Ends when every state came (the reader is done) or one took too long.
-            while let Ok((uid, state)) = rx.recv_timeout(STATE_WAIT) {
+            while let Ok((uid, state)) = rx.recv_timeout(wait) {
                 states.insert(uid, state);
             }
             for s in &mut self.strips {

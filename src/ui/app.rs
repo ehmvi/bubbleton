@@ -110,6 +110,8 @@ struct Reading {
     states: crossbeam_channel::Receiver<(DeviceRef, String)>,
     reader: JoinHandle<()>,
     started: Instant,
+    /// How many of those that reported an edit, which are read first, are still to come.
+    edited: usize,
     /// Devices the UI thread read too meanwhile: this reading may have an older state of them.
     synced: Vec<std::sync::Weak<device::Device>>,
 }
@@ -149,11 +151,9 @@ pub struct State {
     autosave: Option<Autosave>,
     #[cfg(target_os = "linux")]
     reading: Option<Reading>,
-    /// When plugin states were last read for a save, and when those of all plugins were.
+    /// When plugin states were last read for a save.
     #[cfg(target_os = "linux")]
     last_read: Option<Instant>,
-    #[cfg(target_os = "linux")]
-    last_read_all: Option<Instant>,
     /// Status text of a failed or slow session save, until one works.
     save_error: Option<String>,
     /// The last audio start failed for want of a server: when it was last looked for.
@@ -210,12 +210,12 @@ const SAVE_RETRY: Duration = Duration::from_secs(10);
 /// An autosave that takes this long is told in the status.
 const SAVE_SLOW: Duration = Duration::from_secs(10);
 
-/// How long a save waits for plugin states being read. They then go into the next one.
+/// How long a save waits for the states of edited plugins. They then go into the next one.
 #[cfg(target_os = "linux")]
 const READ_WAIT: Duration = Duration::from_secs(1);
-/// Time between reads of every plugin, also of those that reported no edit: not all plugins do.
+/// Longest time between reads of the plugin states when no plugin reports an edit: not all do.
 #[cfg(target_os = "linux")]
-const READ_ALL: Duration = Duration::from_secs(300);
+const READ_ANYWAY: Duration = Duration::from_secs(300);
 
 /// Session edits save at two seconds. Plugin-only edits wait beyond five seconds.
 fn save_due(dirty: bool, edited: bool, elapsed: Duration) -> bool {
@@ -635,7 +635,7 @@ impl App {
         let free = {
             self.read_states_when_due(since);
             let reading = self.core.reading.as_ref();
-            free && reading.is_none_or(|r| r.started.elapsed() >= READ_WAIT)
+            free && reading.is_none_or(|r| r.edited == 0 || r.started.elapsed() >= READ_WAIT)
         };
         // Plugin calls run on this thread, so there is no other to read them on.
         #[cfg(not(target_os = "linux"))]
@@ -648,8 +648,8 @@ impl App {
         }
     }
 
-    /// Starts to read the states of the plugins that reported an edit, and now and then of all
-    /// of them, for a save that is due.
+    /// Starts to read the plugin states for a save that is due, when a plugin reported an edit or
+    /// they were not read for long. Those that reported one come first.
     #[cfg(target_os = "linux")]
     fn read_states_when_due(&mut self, since: Duration) {
         let past = |t: Option<Instant>, wait| t.is_none_or(|t| t.elapsed() >= wait);
@@ -657,8 +657,8 @@ impl App {
             return;
         }
         let edited = plugin_edited();
-        let all = past(self.core.last_read_all, READ_ALL);
-        if !(edited || all) {
+        let anyway = past(self.core.last_read, READ_ANYWAY);
+        if !(edited || anyway) {
             return;
         }
         let mut devs = Vec::new();
@@ -673,20 +673,18 @@ impl App {
         }
         // Settings may also change in an open window without any other edit.
         let open = || devs.iter().any(|d| d.imp.editor_open());
-        if !save_due(self.core.unsaved, edited, since) && !(all && open()) {
+        if !save_due(self.core.unsaved, edited, since) && !(anyway && open()) {
             return;
         }
         self.core.last_read = Some(Instant::now());
         // Edits plugins tell of from here on belong to the next reading.
         clear_plugin_edited();
-        if all {
-            self.core.last_read_all = self.core.last_read;
-        } else {
-            devs.retain(|d| d.imp.edited());
-        }
         if devs.is_empty() {
             return;
         }
+        let (mut devs, rest): (Vec<_>, Vec<_>) = devs.into_iter().partition(|d| d.imp.edited());
+        let edited = devs.len();
+        devs.extend(rest);
         let (tx, states) = crossbeam_channel::unbounded();
         let reader = std::thread::Builder::new().name("plugin states".into()).spawn(move || {
             for dev in devs {
@@ -703,6 +701,7 @@ impl App {
                     states,
                     reader,
                     started: Instant::now(),
+                    edited,
                     synced: Vec::new(),
                 })
             }
@@ -713,14 +712,23 @@ impl App {
         }
     }
 
+    /// An autosave is reading plugin states.
+    pub(super) fn reading_states(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.core.reading.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     /// Takes the plugin states read so far. A device that was removed meanwhile needs them no
     /// more.
     #[cfg(target_os = "linux")]
     fn poll_states(&mut self) {
-        let Some(r) = &self.core.reading else { return };
+        let Some(r) = &mut self.core.reading else { return };
         // Asked first, so that nothing sent before the end is missed.
         let ended = r.reader.is_finished();
         let mut got: Vec<_> = r.states.try_iter().collect();
+        r.edited = r.edited.saturating_sub(got.len());
         let mut unsure = false;
         if !got.is_empty() {
             for c in &mut self.chans {
@@ -746,7 +754,6 @@ impl App {
         }
         if unsure {
             // Which of the two is newer is not known, and this one may have taken an edit along.
-            self.core.last_read_all = None;
             mark_plugin_edited();
         }
         if ended {
@@ -2943,11 +2950,7 @@ mod tests {
         for _ in 0..2000 {
             late_tick(app);
             app.end_autosave();
-            #[cfg(target_os = "linux")]
-            let reading = app.core.reading.is_some();
-            #[cfg(not(target_os = "linux"))]
-            let reading = false;
-            if !reading && !app.unsaved() && !plugin_edited() {
+            if !app.reading_states() && !app.unsaved() && !plugin_edited() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -3051,7 +3054,7 @@ mod tests {
         app.last_save = ago(11);
         #[cfg(target_os = "linux")]
         {
-            app.core.last_read = None;
+            app.core.last_read = Some(ago(3));
         }
         app.tick();
     }
@@ -3065,7 +3068,8 @@ mod tests {
     }
 
     /// While a plugin takes its time to answer, ticks go on, other edits are saved without it,
-    /// what is edited meanwhile is saved next, and a device removed meanwhile is no trouble.
+    /// at once if the plugin has none of its own to tell, what is edited meanwhile is saved next,
+    /// and a device removed meanwhile is no trouble.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tick_does_not_wait_for_a_plugin() {
@@ -3108,12 +3112,25 @@ mod tests {
         assert!(app.unsaved() && plugin_edited());
         settle(&mut app);
         assert_eq!(saved(1), "0000000000000002");
-        // Only the one that was edited was asked.
-        assert_eq!([reads(0), reads(1), reads(2)], [before[0], before[1] + 2, before[2]]);
+
+        // Another one holds up the reading: the edited plugin was asked before it.
+        plugins[0].held.store(true, Ordering::SeqCst);
+        plugins[1].edit(3);
+        late_tick(&mut app);
+        while app.core.reading.as_ref().is_some_and(|r| r.edited > 0) {
+            std::thread::sleep(Duration::from_millis(1));
+            late_tick(&mut app);
+        }
+        app.end_autosave();
+        assert_eq!(saved(1), "0000000000000003");
+        assert!(plugins[0].held.load(Ordering::SeqCst) && app.core.reading.is_some());
+        plugins[0].held.store(false, Ordering::SeqCst);
+        settle(&mut app);
+        let before = [reads(0), reads(1), reads(2)];
 
         // Removed while it is read.
         plugins[2].held.store(true, Ordering::SeqCst);
-        plugins[2].edit(3);
+        plugins[2].edit(4);
         late_tick(&mut app);
         while reads(2) == before[2] {
             std::thread::yield_now();
@@ -3158,8 +3175,34 @@ mod tests {
         }
     }
 
-    /// Settings changed without a word are saved with the next save after five minutes, and
-    /// without any other edit while a plugin window is open.
+    /// Undo brings back the state a plugin had when it was deleted, also when that can only be
+    /// read after the one an autosave has asked for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn undo_waits_for_a_plugin_that_an_autosave_is_reading() {
+        if isolated_home().is_none() {
+            return;
+        }
+        let (mut app, dir) = temp_app("undo-reading");
+        let plugin = remote(&mut app, 0, 750_000);
+        app.checkpoint();
+        plugin.edit(1);
+        late_tick(&mut app);
+        while plugin.reads.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        plugin.edit(2);
+        app.chans[0].s.plugins.clear();
+        app.chans[0].live.clear();
+        app.touch_structure();
+        app.checkpoint();
+        app.undo_redo(false);
+        assert_eq!(app.chans[0].s.plugins[0].state, plugin.full());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings changed without a word are saved with the next edit of any plugin, or with any
+    /// save after five minutes.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_plugin_that_tells_of_no_edit_is_saved_now_and_then() {
@@ -3173,16 +3216,23 @@ mod tests {
                 .clone()
         };
         let plugin = remote(&mut app, 0, 0);
-        app.touch();
+        mark_plugin_edited();
         settle(&mut app);
         plugin.value.store(7, Ordering::SeqCst);
         app.touch();
         settle(&mut app);
         assert_eq!(saved(), "0000000000000000");
-        app.core.last_read_all = Some(ago(301));
-        late_tick(&mut app);
+        app.core.last_read = Some(ago(301));
+        app.last_save = ago(11);
+        app.tick();
         assert!(app.core.reading.is_none(), "nothing is due");
         app.touch();
+        app.tick();
+        assert!(app.core.reading.is_some());
+        settle(&mut app);
+        assert_eq!(saved(), plugin.full());
+        plugin.value.store(9, Ordering::SeqCst);
+        remote(&mut app, 1, 0).edit(1);
         settle(&mut app);
         assert_eq!(saved(), plugin.full());
         // The last state of a plugin that is unloaded, too.
@@ -3216,6 +3266,7 @@ mod tests {
             let mut plugins: Vec<_> = (0..4)
                 .map(|i| Some(remote(&mut app, i, [0, 300, 2000][below(3) as usize])))
                 .collect();
+            app.sync_plugin_states();
             let mut silent = false;
             for n in 1..=below(80) as u64 {
                 let i = below(4) as usize;
@@ -3270,7 +3321,7 @@ mod tests {
             let want: Vec<_> = plugins.iter().map(|p| p.as_ref().map(|p| p.full())).collect();
             if below(2) == 0 {
                 if silent {
-                    app.core.last_read_all = None;
+                    mark_plugin_edited();
                 }
                 app.touch();
                 settle(&mut app);

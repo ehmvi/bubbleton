@@ -157,9 +157,11 @@ Shared state between threads:
       So `session.tmp` has one writer and an older session never replaces a newer one. When the
       thread cannot start or panics, the UI thread saves;
     - on Linux a thread of its own reads plugin states for an autosave, so a slow or hung plugin
-      never holds the window. It asks the plugins that reported an edit (or whose window was
-      closed) since their last read, and all of them with a save after 5 minutes, since not every
-      plugin reports its edits. A save waits for it at most 1 s; what comes later is saved next.
+      never holds the window. When a plugin reported an edit or its window was closed, it asks
+      those plugins first and then all others, since not every plugin reports its edits. Without
+      any report it asks with a save, or while a plugin window is open, after 5 minutes. A save
+      waits at most 1 s for the plugins that reported an edit, and not for the others; what comes
+      later is saved next.
       A state goes to the device it was read from, if that is still there. Where the UI thread
       read the same device meanwhile, that state stays and the plugins are read again. On macOS
       plugin calls run on the main thread, so all states are read there, as before. Quit, presets
