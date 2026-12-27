@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-27
+
 ### Fixed
 
 - On Linux, choosing another buffer size interrupts the sound for a shorter time.
