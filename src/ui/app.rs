@@ -149,6 +149,8 @@ pub struct State {
     save_error: Option<String>,
     /// The last audio start failed for want of a server: when it was last looked for.
     no_server: Option<Instant>,
+    /// Since when devices wait to be unloaded until their strip or chain has faded out.
+    fading: Option<Instant>,
     /// Ids of strips removed since the engine last installed the strip list. `ops` hands none
     /// of them to a new strip until then: `Engine::install` would carry the removed strip's
     /// ramps, held notes and loudness to it, and the prune of maps and sidechain sources in
@@ -191,6 +193,8 @@ pub(super) fn sync_builtin_states(descs: &mut [PluginDesc], live: &[Live]) {
     }
 }
 
+/// How long a device that is switched off waits for its strip or chain to fade out.
+const FADE_WAIT: Duration = Duration::from_secs(1);
 /// Quiet time after a change before the session is saved.
 const SAVE_DIRTY: Duration = Duration::from_secs(2);
 /// Quiet time after a plugin reported an edit before the session is saved.
@@ -759,6 +763,8 @@ impl App {
         let rate = self.rate_block();
         let mut failed = Vec::new();
         let mut defer = false;
+        let cut = self.core.fading.is_some_and(|t| t.elapsed() >= FADE_WAIT);
+        let mut fading = false;
         let missing = &mut self.missing_plugins;
         for ch in &mut self.chans {
             if ch.live.len() != ch.s.plugins.len() {
@@ -767,7 +773,7 @@ impl App {
             let active = ch.s.active;
             let id = ch.s.id;
             // Only asked for a device that would be unloaded.
-            let fades = |chain| self.engine.fades_out(id, chain);
+            let fades = |chain| self.engine.fades_out(id, chain, cut);
             for (at, (desc, slot)) in ch.s.plugins.iter_mut().zip(&mut ch.live).enumerate() {
                 if let Live::Rack(chains) = slot {
                     let Some(cs) = &mut desc.chains else { continue };
@@ -781,7 +787,7 @@ impl App {
                                 // The tick after the next block unloads it.
                                 let off = if active { Some((at, c)) } else { None };
                                 if fades(off) {
-                                    self.need_sync = true;
+                                    fading = true;
                                     continue;
                                 }
                             }
@@ -804,7 +810,7 @@ impl App {
                     };
                     let wanted = device::should_load(active, desc.enabled, true, true);
                     if !wanted && dev.is_some() && desc.enabled && fades(None) {
-                        self.need_sync = true;
+                        fading = true;
                         continue;
                     }
                     if let Some(next) = sync_device(desc, dev, wanted, rate, missing, &mut failed, &mut defer) {
@@ -814,6 +820,8 @@ impl App {
                 }
             }
         }
+        self.need_sync |= fading;
+        self.core.fading = fading.then(|| self.core.fading.unwrap_or_else(Instant::now));
         if !failed.is_empty() {
             self.status = format!("Could not load: {}", failed.join(", "));
         }
@@ -3308,6 +3316,35 @@ mod tests {
             assert_eq!(gone(&app), (true, i == 1));
         }
         assert_eq!(engine_peak(&app), 0.0);
+    }
+
+    /// No audio block comes, as when the server hangs or a strip rests: what is switched off is
+    /// unloaded all the same, once, and is not heard when the blocks come again.
+    #[test]
+    fn a_fade_out_without_blocks_ends() {
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![PluginDesc::builtin(model::BUILTIN_UTILITY, "Utility")];
+        let mut app = default_app();
+        app.apply_preset(
+            "P",
+            two_tracks([rack.chains.as_ref().unwrap()[0].plugins.clone(), vec![rack]]),
+        );
+        tick_until(&mut app, |a| !a.loading);
+        for _ in 0..200 {
+            play(&app);
+        }
+        app.chans[0].s.active = false;
+        app.chans[1].s.plugins[0].chains.as_mut().unwrap()[0].active = false;
+        app.touch();
+        app.tick();
+        assert!(app.core.fading.is_some());
+        tick_until(&mut app, |a| {
+            matches!(a.chans[0].live[0], Live::Unloaded)
+                && matches!(&a.chans[1].live[0], Live::Rack(r) if r[0][0].is_none())
+        });
+        app.tick();
+        assert!(app.core.fading.is_none() && !app.need_sync);
+        assert_eq!(play(&app), (0.0, 0.0));
     }
 
     /// A plugin so slow that the load went on without it still keeps its strip silent, says so,
