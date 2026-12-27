@@ -268,7 +268,7 @@ pub fn load(desc: &PluginDesc, kind: DevKind, rate: f64, block: usize) -> Result
         retired: Mutex::new(None),
         health: Mutex::new(Health::Loading),
         settled: AtomicBool::new(false),
-        settling: AtomicBool::new(false),
+        settling: AtomicBool::new(true),
         ended: Mutex::new(None),
         past_crash: Mutex::new(None),
         restarts: AtomicU32::new(1),

@@ -104,8 +104,6 @@ struct Loader {
     /// Paths that could not be loaded. Known to the mixer only at the end of the load: until then
     /// another strip may still wait for the same plugin.
     missing: HashSet<String>,
-    /// Strips installed so far.
-    strips: usize,
     why: LoadWhy,
     /// Strip ids and device paths at the time of the request. A strip is only installed if it
     /// still has this shape.
@@ -1480,10 +1478,12 @@ impl App {
                     (_, why @ (LoadWhy::Slots(_) | LoadWhy::Preset(_) | LoadWhy::Insert(_))) => {
                         self.finish_load(failed, why)
                     }
-                    (Ok(_), why) if l.shape == self.shape() && l.strips == l.shape.len() => {
+                    (Ok(_), why) => {
+                        // Strips edited meanwhile have none yet. They are loaded next, and those
+                        // that already play keep their devices.
+                        self.empty_slots();
                         self.finish_load(failed, why);
                     }
-                    (Ok(_), why) => self.core.pending.push_front(why),
                     (Err(_), why) => self.give_up(why),
                 }
             }
@@ -1602,7 +1602,6 @@ impl App {
                     parts,
                     failed: Vec::new(),
                     missing: HashSet::new(),
-                    strips: 0,
                     why,
                     shape,
                     rate,
@@ -1639,10 +1638,14 @@ impl App {
             match part.loaded {
                 Loaded::Strip(live) => {
                     let paths = |c: &Channel| c.s.plugins.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
-                    let (Some(c), Some((id, shape))) = (self.chans.get_mut(part.index), l.shape.get(part.index)) else {
+                    let Some((id, shape)) = l.shape.get(part.index) else {
                         continue;
                     };
-                    if c.s.id != *id || paths(c) != *shape || live.len() != shape.len() {
+                    // It may have moved.
+                    let Some(c) = self.chans.iter_mut().find(|c| c.s.id == *id) else {
+                        continue;
+                    };
+                    if paths(c) != *shape || live.len() != shape.len() {
                         continue;
                     }
                     if now != l.rate {
@@ -1651,7 +1654,6 @@ impl App {
                     // Instances replaced by a new load: their editor windows go with them.
                     device::close_editors(&c.live);
                     c.live = live;
-                    l.strips += 1;
                 }
                 Loaded::Slot(job, live) => {
                     if let Live::Dev(d) = &live {
@@ -3144,6 +3146,37 @@ mod tests {
         assert!(app.status.contains("hold-late-fail"), "{}", app.status);
     }
 
+    /// Strips moved, deleted or edited while the session loads: those that already play keep the
+    /// devices they have, and the others still get theirs.
+    // On macOS all strips come in together, when the whole load ends (AT_END).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_edit_during_the_load_does_not_load_a_playing_strip_again() {
+        use crate::device::slow;
+        let mut app = default_app();
+        let hold = slow::hold("edit-late");
+        let strips = two_tracks([vec![slow_plugin("edit-first")], vec![slow_plugin("edit-late")]]).strips;
+        app.chans = strips.into_iter().map(Channel::new).collect();
+        app.request_load(LoadWhy::Start);
+        tick_until(&mut app, |a| a.chans[0].live.len() == 1);
+        let device = |c: &Channel| match &c.live[..] {
+            [Live::Dev(d)] => d.clone(),
+            _ => panic!("not loaded"),
+        };
+        let first = device(&app.chans[0]);
+        assert!(play(&app).1 > 0.3);
+        app.chans.swap(0, 1);
+        app.chans.remove(2);
+        app.touch_structure();
+        app.tick();
+        drop(hold);
+        tick_until(&mut app, |a| !a.loading);
+        assert!(std::sync::Arc::ptr_eq(&first, &device(&app.chans[1])), "loaded again");
+        assert_eq!(device(&app.chans[0]).path, slow::path("edit-late"));
+        assert!(app.build_cfgs().iter().all(|c| c.ready));
+        assert!(play(&app).1 > 0.6);
+    }
+
     /// The Main waits for its own plugins too, and holds back everything that goes through it.
     #[test]
     fn a_loading_main_holds_back_the_mix() {
@@ -3181,7 +3214,6 @@ mod tests {
             parts,
             failed: Vec::new(),
             missing: HashSet::new(),
-            strips: 0,
             why: LoadWhy::Slots(SlotWhy::Edit),
             shape: app.shape(),
             rate: app.rate_block(),
