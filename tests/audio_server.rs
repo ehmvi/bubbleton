@@ -1176,15 +1176,21 @@ fn j_cpu_and_no_alloc() {
 // ---------------------------------------------------------------------------------------------
 // i. another program forces a buffer size: audio plays on
 
-/// Counts as "the audio thread", and notes the prepares and the largest block.
+/// Counts as "the audio thread", and notes the prepares and the largest block. Its latency is the
+/// block size it was prepared for, as that of some plugins.
 #[derive(Default)]
 struct Watch {
     prepared: AtomicUsize,
+    block: AtomicUsize,
     largest: AtomicUsize,
 }
 impl Processor for Watch {
-    fn prepare(&self, _: f64, _: usize) {
+    fn prepare(&self, _: f64, block: usize) {
         self.prepared.fetch_add(1, Ordering::Relaxed);
+        self.block.store(block, Ordering::Relaxed);
+    }
+    fn latency_samples(&self) -> usize {
+        self.block.load(Ordering::Relaxed)
     }
     fn process(&self, l: &mut [f32], _: &mut [f32]) {
         RT.with(|c| c.set(true));
@@ -1197,6 +1203,19 @@ impl Processor for Watch {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+fn watch() -> DeviceRef {
+    Arc::new(Device {
+        path: "watch".into(),
+        cid: String::new(),
+        name: "Watch".into(),
+        kind: DevKind::Utility,
+        enabled: AtomicBool::new(true),
+        busy_ns: Default::default(),
+        invalid: Default::default(),
+        imp: Box::new(Watch::default()),
+    })
 }
 
 /// A client that records Bubbleton's first output while its flag is set. Unlike the Probe it feeds
@@ -1249,16 +1268,7 @@ fn i_buffer_size_changes_play_on() {
     // Not the Probe: a loop through it would change its length with the buffer.
     cfg.wasapi_out = "Test Sink".into();
     let mut app = start_app(vec![track("T1", 0), master()], cfg, vec![]);
-    let watch = Arc::new(Device {
-        path: "watch".into(),
-        cid: String::new(),
-        name: "Watch".into(),
-        kind: DevKind::Utility,
-        enabled: AtomicBool::new(true),
-        busy_ns: Default::default(),
-        invalid: Default::default(),
-        imp: Box::new(Watch::default()),
-    });
+    let watch = watch();
     app.chans[1]
         .s
         .plugins
@@ -1321,6 +1331,76 @@ fn i_buffer_size_changes_play_on() {
     );
     assert_eq!(node_serial(), node, "a new client");
     drop(tape);
+    stop_app(app);
+}
+
+/// The user's own change keeps the connection, and leaves everything prepared as a restart would.
+#[test]
+#[ignore]
+fn i_own_buffer_change() {
+    guard();
+    let _p = Probe::new();
+    let mut cfg = probe_cfg();
+    cfg.block = 256;
+    cfg.wasapi_out = "Test Sink".into();
+    let mut capture = track("T1", 0);
+    capture.plugins = vec![ir_capture(), util(0.0), ir_capture()];
+    let mut app = start_app(vec![capture, master()], cfg, vec![]);
+    let dev = watch();
+    app.chans[1]
+        .s
+        .plugins
+        .push(PluginDesc::builtin(BUILTIN_UTILITY, "Utility"));
+    app.chans[1].live.push(Live::Dev(dev.clone()));
+    app.need_rebuild = true;
+    run(&mut || app.tick(), 300);
+    let watch = dev.imp.as_any().downcast_ref::<Watch>().unwrap();
+    // The size running after the choice, and whether the client is a new one.
+    let choose = |app: &mut App, block: usize| {
+        let node = node_serial();
+        let before = app.sess.audio.clone();
+        app.sess.audio.block = block;
+        watch.prepared.store(0, Ordering::Relaxed);
+        app.apply_audio(&before);
+        watch.largest.store(0, Ordering::Relaxed);
+        let now = app.audio.as_ref().unwrap().info().block;
+        run(&mut || app.tick(), 200);
+        let b = app.audio.as_ref().unwrap();
+        assert_eq!(b.info().block, now, "known at once");
+        assert!((b.info().latency_ms - 2000.0 * now as f64 / b.info().sr).abs() < 1e-9);
+        assert_eq!(app.sess.audio.block, block, "the chosen size stays");
+        assert_eq!(b.max_block(), now, "devices loaded later are prepared for it");
+        assert_eq!(watch.prepared.load(Ordering::Relaxed), 1);
+        assert_eq!(watch.latency_samples(), now, "no latency of a larger size is kept");
+        assert_eq!(
+            watch.largest.load(Ordering::Relaxed),
+            now,
+            "the engine runs whole blocks"
+        );
+        (now, node_serial() != node)
+    };
+    for block in [128, 64, 256, 1024, 128] {
+        assert_eq!(choose(&mut app, block), (block, false));
+    }
+    assert_eq!(app.status, "");
+
+    // An IR capture ends: it would miss what the change skips.
+    let source = live_dev(&app, 0, 0);
+    source.imp.as_any().downcast_ref::<IrCapture>().unwrap().start_capture();
+    assert!(ircapture::is_capturing());
+    assert_eq!(choose(&mut app, 256), (256, false));
+    assert!(!ircapture::is_capturing());
+
+    // Another program holds the size: ours waits, as after any restart.
+    set_quantum(512);
+    run(&mut || app.tick(), 200);
+    assert_eq!(app.audio.as_ref().unwrap().info().block, 512);
+    assert_eq!(choose(&mut app, 128), (512, true));
+    assert!(app.status.contains("to 512 samples"), "{:?}", app.status);
+    set_quantum(0);
+    run(&mut || app.tick(), 500);
+    assert_eq!(app.audio.as_ref().unwrap().info().block, 128);
+    assert_eq!(app.status, "");
     stop_app(app);
 }
 

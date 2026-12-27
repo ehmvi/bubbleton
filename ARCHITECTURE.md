@@ -208,10 +208,13 @@ Shared state between threads:
       second. A main device that comes after that is used from the next start of audio on.
       Starts after a wait are a second apart;
     - on Linux another program may change the buffer size while audio runs, without a restart.
-      Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
+      Devices and the engine stay prepared for the size they had (`Backend::max_block`).
       The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that
       runs. The session keeps the chosen size, and our own request takes effect again when the
-      other program lets go;
+      other program lets go. A size chosen in Settings also keeps the connection
+      (`App::apply_audio`), but devices and the engine are prepared for it as after a restart.
+      Audio restarts when the server does not run that size within 100 ms, or ran another size
+      than the chosen one before;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
     - PipeWire hides the ports of a JACK client that does not run, as while our restart changes the

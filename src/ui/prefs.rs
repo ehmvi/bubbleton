@@ -156,7 +156,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.dirty = true;
     }
     if app.sess.audio != before {
-        app.restart_audio();
+        app.apply_audio(&before);
         app.dirty = true;
     }
     if !open {

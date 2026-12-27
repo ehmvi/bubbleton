@@ -1027,13 +1027,10 @@ impl App {
                 if self.status.starts_with("Audio device error: ") {
                     self.status.clear();
                 }
-                let (sr, block) = (b.info().sr, b.max_block());
                 #[cfg(target_os = "linux")]
                 self.core.programs.restart(b.client_name());
                 self.audio = Some(b);
-                for c in &self.chans {
-                    device::for_each(&c.live, &mut |d| d.imp.prepare(sr, block));
-                }
+                self.prepare_devices();
                 #[cfg(target_os = "linux")]
                 self.tell_buffer(false);
                 self.reopen_midi();
@@ -1092,6 +1089,43 @@ impl App {
                 self.status = s.clone();
             }
         }
+    }
+
+    /// Prepares every device for the rate and block size of the running audio. The engine must be
+    /// empty, so that none is processed meanwhile.
+    fn prepare_devices(&self) {
+        let (sr, block) = self.rate_block();
+        for c in &self.chans {
+            device::for_each(&c.live, &mut |d| d.imp.prepare(sr, block));
+        }
+    }
+
+    /// Applies `sess.audio`, which was `before`. When only the buffer size changed, the connection
+    /// to the server stays. Devices and the engine are prepared for the new size all the same: the
+    /// latency of a plugin can depend on it, and an IR capture must end.
+    pub fn apply_audio(&mut self, before: &model::AudioCfg) {
+        #[cfg(target_os = "linux")]
+        {
+            let block = self.sess.audio.block;
+            let only_block = model::AudioCfg {
+                block,
+                ..before.clone()
+            } == self.sess.audio;
+            // While another size than the chosen one runs, another program or the server decides,
+            // and waiting for ours would be in vain.
+            let ours = |b: &Backend| before.block == 0 || b.info().block == before.block;
+            if only_block && self.audio.as_mut().is_some_and(|b| ours(b) && b.set_block(block)) {
+                let (sr, block) = self.rate_block();
+                self.engine.rebuild(Vec::new(), sr, block);
+                self.prepare_devices();
+                self.tell_buffer(false);
+                self.rebuild_engine();
+                return;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = before;
+        self.restart_audio();
     }
 
     /// Reconnects the ticked MIDI inputs; sets "MIDI input unavailable: ..." on errors.
