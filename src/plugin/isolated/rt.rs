@@ -327,7 +327,10 @@ impl Audio {
         p.map.midi_len.store(self.midi.len() as u32, Relaxed);
         p.map.frames.store(n as u32, Relaxed);
         p.map.sidechain.store(sc.is_some().into(), Relaxed);
-        p.map.priority.store(clock.priority, Relaxed);
+        // Outside a callback the plugin keeps the priority it has.
+        if clock.priority != 0 {
+            p.map.priority.store(clock.priority, Relaxed);
+        }
         self.midi.clear();
         let now = now_ns();
         let end = if clock.end == 0 {

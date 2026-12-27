@@ -23,7 +23,7 @@ fn park_limit(sr: f64, enabled: bool) -> u64 {
     if enabled { (sr * 30.0) as u64 } else { u64::MAX }
 }
 
-fn above_silence(l: &[f32], r: &[f32]) -> bool {
+pub(crate) fn above_silence(l: &[f32], r: &[f32]) -> bool {
     l.iter().chain(r).any(|x| x.abs() > SILENCE)
 }
 
