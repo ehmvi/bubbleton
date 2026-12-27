@@ -15,6 +15,7 @@
 //! [`RtPorts`] in a `pending` slot; the callback takes it with `try_lock` at the start of a cycle
 //! and hands the previous set back in a `retired` slot, then stores the set's generation. A port
 //! is unregistered only once the callback has reported a generation that no longer contains it.
+use super::wait::Mains;
 use super::{CLIENT_NAME, Dev, Info, MAX_CH, MAX_EVENTS, channel_msg, denormals_off, make_info};
 use crate::engine::{EngineHandle, Ports};
 use crate::midi::Shared;
@@ -26,7 +27,8 @@ use jack::{
 };
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 /// Name of the short-lived client used for listing when no backend runs.
@@ -63,7 +65,7 @@ fn group_ports(names: &[String]) -> Vec<(&str, Vec<&str>)> {
 }
 
 /// Devices with their channel counts, `exclude`d client names left out.
-fn dev_list(names: &[String], exclude: &[&str]) -> Vec<Dev> {
+pub(super) fn dev_list(names: &[String], exclude: &[&str]) -> Vec<Dev> {
     group_ports(names)
         .into_iter()
         .filter(|(c, _)| !exclude.contains(c))
@@ -145,11 +147,17 @@ fn with_client<R>(f: impl FnOnce(&Client) -> R) -> Option<R> {
     if let Some(l) = live {
         return Some(f(l.ac.as_client()));
     }
-    let (c, _) = Client::new(QUERY_NAME, ClientOptions::NO_START_SERVER).ok()?;
-    Some(f(&c))
+    open_query().map(|c| f(&c))
 }
 
-fn audio_ports(c: &Client, flags: PortFlags) -> Vec<String> {
+/// A client for listing only. Never starts a server.
+pub(super) fn open_query() -> Option<Client> {
+    Client::new(QUERY_NAME, ClientOptions::NO_START_SERVER)
+        .ok()
+        .map(|(c, _)| c)
+}
+
+pub(super) fn audio_ports(c: &Client, flags: PortFlags) -> Vec<String> {
     c.ports(None, Some(AUDIO_TYPE), flags)
 }
 
@@ -180,12 +188,6 @@ pub fn all_sources(is_input: bool) -> Vec<Dev> {
         dev_list(&names, &[CLIENT_NAME, c.name()])
     })
     .unwrap_or_default()
-}
-
-/// True when an audio server answers (a short-lived client opens). Never starts a server.
-/// Polled about once a second while audio is down for want of a server.
-pub fn server_reachable() -> bool {
-    with_client(|_| ()).is_some()
 }
 
 /// Names of the MIDI inputs that can be ticked (physical MIDI capture ports), in a stable order.
@@ -220,6 +222,8 @@ struct Status {
     /// Generation of the port set the callback uses.
     active_gen: AtomicU64,
     restart: AtomicBool,
+    /// The server dropped our client; `restart` is set too.
+    lost: AtomicBool,
     /// Frames of the last cycle, and number of cycles seen (for settling at start).
     frames: AtomicU32,
     cycles: AtomicU32,
@@ -239,6 +243,7 @@ impl Status {
             slots: Mutex::new(Slots::default()),
             active_gen: AtomicU64::new(0),
             restart: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             frames: AtomicU32::new(0),
             cycles: AtomicU32::new(0),
             sr: AtomicU32::new(0),
@@ -359,22 +364,67 @@ impl ProcessHandler for Proc {
     }
 }
 
+/// Other clients or ports appeared.
+const PORTS: u32 = 1;
+/// The server went away or its rate changed: the UI loop has to look now.
+const RESTART: u32 = 2;
+/// The client is gone, and the reconnect thread with it.
+const END: u32 = 4;
+
+/// Wakes the reconnect thread from a notification. JACK may call those from its audio thread and
+/// asks for signal-safe code in `shutdown`, so ringing takes no lock and allocates nothing: an
+/// atomic store, then `unpark`, which is an atomic swap and at most one futex wake.
+#[derive(Default)]
+struct Bell {
+    bits: AtomicU32,
+    thread: OnceLock<Thread>,
+}
+
+impl Bell {
+    fn ring(&self, bit: u32) {
+        self.bits.fetch_or(bit, Ordering::Relaxed);
+        // With the fence in `answer`: this sees the thread, or the thread sees the bit.
+        fence(Ordering::SeqCst);
+        if let Some(t) = self.thread.get() {
+            t.unpark();
+        }
+    }
+
+    /// Makes the calling thread the one that is woken.
+    fn answer(&self) {
+        let _ = self.thread.set(std::thread::current());
+        fence(Ordering::SeqCst);
+    }
+
+    fn take(&self) -> u32 {
+        self.bits.swap(0, Ordering::Acquire)
+    }
+}
+
 struct Notif {
     st: Arc<Status>,
-    /// Wakes the reconnect thread; never blocks.
-    wake: crossbeam_channel::Sender<()>,
+    bell: Arc<Bell>,
+}
+
+impl Drop for Notif {
+    fn drop(&mut self) {
+        self.bell.ring(END);
+    }
 }
 
 impl NotificationHandler for Notif {
     unsafe fn shutdown(&mut self, _: ClientStatus, _: &str) {
-        self.st.restart.store(true, Ordering::Relaxed);
+        self.st.lost.store(true, Ordering::Relaxed);
+        self.st.restart.store(true, Ordering::Release);
+        self.bell.ring(RESTART);
     }
 
     fn sample_rate(&mut self, _: &Client, srate: Frames) -> Control {
         fence(Ordering::SeqCst);
         let known = self.st.sr.load(Ordering::Relaxed);
         if known != 0 && known != srate {
-            self.st.restart.store(true, Ordering::Relaxed);
+            self.st.restart.store(true, Ordering::Release);
+            self.bell.ring(RESTART);
         }
         Control::Continue
     }
@@ -383,7 +433,7 @@ impl NotificationHandler for Notif {
     // reconnecting nor change the device lists.
     fn client_registration(&mut self, c: &Client, name: &str, is_registered: bool) {
         if is_registered && name != c.name() {
-            let _ = self.wake.try_send(());
+            self.bell.ring(PORTS);
         }
     }
 
@@ -397,28 +447,45 @@ impl NotificationHandler for Notif {
             .and_then(|p| p.name().ok())
             .is_none_or(|n| is_foreign(c.name(), &n));
         if foreign {
-            let _ = self.wake.try_send(());
+            self.bell.ring(PORTS);
         }
     }
 }
 
 /// Connections we want, redone by a helper thread when ports appear (connecting is not allowed
-/// inside a notification callback). The thread ends when the client goes (its channel closes).
-/// After connecting it raises `Status::changed`, so the UI can retry `set_extra` for devices
-/// that had no group.
-fn spawn_reconnector(
-    live: Weak<Live>,
-    st: Arc<Status>,
-    links: Arc<Mutex<Vec<(String, String)>>>,
-    rx: crossbeam_channel::Receiver<()>,
-) {
+/// inside a notification callback). The thread ends when the client goes. After connecting it
+/// raises `Status::changed`, so the UI can retry `set_extra` for devices that had no group. It
+/// also wakes the UI loop, for that and when the server goes away: a hidden window looks only once
+/// a second by itself.
+fn spawn_reconnector(live: Weak<Live>, st: Arc<Status>, links: Arc<Mutex<Vec<(String, String)>>>, bell: Arc<Bell>) {
     let _ = std::thread::Builder::new()
         .name("bubbleton-jack-links".into())
         .spawn(move || {
-            while rx.recv().is_ok() {
-                // Devices register their ports in a burst: connect once after it.
-                std::thread::sleep(Duration::from_millis(100));
-                while rx.try_recv().is_ok() {}
+            bell.answer();
+            // Devices register their ports in a burst: connect once after it.
+            let mut due: Option<Instant> = None;
+            loop {
+                let rung = bell.take();
+                if rung & END != 0 {
+                    break;
+                }
+                if rung & RESTART != 0 {
+                    crate::shell::wake();
+                }
+                if rung & PORTS != 0 {
+                    due.get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+                }
+                match due.map(|d| d.saturating_duration_since(Instant::now())) {
+                    None => {
+                        std::thread::park();
+                        continue;
+                    }
+                    Some(left) if !left.is_zero() => {
+                        std::thread::park_timeout(left);
+                        continue;
+                    }
+                    Some(_) => due = None,
+                }
                 let Some(live) = live.upgrade() else { break };
                 if st.stopped.load(Ordering::Acquire) {
                     break;
@@ -431,6 +498,7 @@ fn spawn_reconnector(
                     }
                 }
                 st.changed.store(true, Ordering::Release);
+                crate::shell::wake();
             }
         });
 }
@@ -549,6 +617,7 @@ impl ProgramPorts {
                             // Missing ports retry on the next registration notification.
                             if ready {
                                 st.changed.store(true, Ordering::Release);
+                                crate::shell::wake();
                             }
                         }
                     }
@@ -594,18 +663,21 @@ pub struct Backend {
 /// it as `node.force-rate` on our own node, as `PIPEWIRE_QUANTUM` would, without touching the
 /// process environment. Returns false where the extension is missing.
 fn request_rate(client: &Client, sr: u32) -> bool {
-    type SetRate = unsafe extern "C" fn(*mut jack::jack_sys::jack_client_t, u32) -> libc::c_int;
+    // SAFETY: `client.raw()` is a live client for the duration of the call.
+    request_rate_fn(|f| unsafe { f(client.raw(), sr) == 0 }).unwrap_or(false)
+}
+
+type SetRate = unsafe extern "C" fn(*mut jack::jack_sys::jack_client_t, u32) -> libc::c_int;
+
+/// Gives `with` the extension [`request_rate`] calls. `None` where the loaded libjack is not
+/// PipeWire's.
+pub(super) fn request_rate_fn<R>(with: impl FnOnce(SetRate) -> R) -> Option<R> {
     // The library jack-sys already loaded: dlopen only takes another reference to it.
     // SAFETY: libjack's initialisers already ran when it was first loaded.
-    let Ok(lib) = (unsafe { libloading::Library::new("libjack.so.0") }) else {
-        return false;
-    };
+    let lib = unsafe { libloading::Library::new("libjack.so.0") }.ok()?;
     // SAFETY: PipeWire's libjack exports `int jack_set_sample_rate(jack_client_t*, jack_nframes_t)`.
-    let Ok(f) = (unsafe { lib.get::<SetRate>(b"jack_set_sample_rate\0") }) else {
-        return false;
-    };
-    // SAFETY: `client.raw()` is a live client for the duration of the call.
-    unsafe { f(client.raw(), sr) == 0 }
+    let f = unsafe { lib.get::<SetRate>(b"jack_set_sample_rate\0") }.ok()?;
+    Some(with(*f))
 }
 
 fn port_name(p: &Port<Unowned>) -> String {
@@ -648,7 +720,16 @@ impl Backend {
             let _ = request_rate(&client, cfg.sr);
         }
 
-        let reg_err = |name: &str| format!("Could not register port '{name}'");
+        // A server that comes and goes can leave in the middle of this. That gets better by
+        // itself, unlike a refusal.
+        let or_gone = |e: String| {
+            if open_query().is_none() {
+                NO_SERVER.to_string()
+            } else {
+                e
+            }
+        };
+        let reg_err = |name: &str| or_gone(format!("Could not register port '{name}'"));
         let mut ins = Vec::new();
         for k in 1..=in_sources.len() {
             let name = format!("in_{k}");
@@ -686,11 +767,14 @@ impl Backend {
             outs: Vec::with_capacity(MAX_CH),
             events: Vec::with_capacity(MAX_EVENTS),
         };
-        let (wake, rx) = crossbeam_channel::bounded(1);
-        let notif = Notif { st: st.clone(), wake };
+        let bell = Arc::new(Bell::default());
+        let notif = Notif {
+            st: st.clone(),
+            bell: bell.clone(),
+        };
         let ac = client
             .activate_async(notif, proc_)
-            .map_err(|_| "Could not start the audio client".to_string())?;
+            .map_err(|_| or_gone("Could not start the audio client".to_string()))?;
         let live = Arc::new(Live { ac });
 
         let main_in = Group {
@@ -727,7 +811,7 @@ impl Backend {
         // what is really running.
         let t0 = Instant::now();
         let mut last = (0, 0);
-        while t0.elapsed() < Duration::from_millis(500) {
+        while t0.elapsed() < Duration::from_millis(500) && !st.lost.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
             let (f, n) = (st.frames.load(Ordering::Relaxed), st.cycles.load(Ordering::Relaxed));
             let rate_ok = cfg.sr == 0 || c.sample_rate() == cfg.sr;
@@ -746,13 +830,14 @@ impl Backend {
         // fence in the handler, either it sees the store or this sees the change.
         fence(Ordering::SeqCst);
         if c.sample_rate() != sr {
-            st.restart.store(true, Ordering::Relaxed);
+            st.restart.store(true, Ordering::Release);
+            bell.ring(RESTART);
         }
         let info = make_info(sr, block, main_in.ports.len(), main_out.ports.len(), &out_dev);
 
         let links = Arc::new(Mutex::new(Vec::new()));
         *LIVE.lock() = Some(Arc::downgrade(&live));
-        spawn_reconnector(Arc::downgrade(&live), st.clone(), links.clone(), rx);
+        spawn_reconnector(Arc::downgrade(&live), st.clone(), links.clone(), bell);
 
         let b = Backend {
             live,
@@ -1068,7 +1153,27 @@ impl Backend {
     /// True once the server has gone away, or its sample rate changed, so the caller should
     /// drop this backend and start a new one. Polled every UI frame.
     pub fn restart_wanted(&self) -> bool {
-        self.st.restart.load(Ordering::Relaxed)
+        self.st.restart.load(Ordering::Acquire)
+    }
+
+    /// True once the server has dropped our client. Starting again then needs a server and its
+    /// devices: wait for them with [`super::Wait`].
+    pub fn server_lost(&self) -> bool {
+        self.st.lost.load(Ordering::Relaxed)
+    }
+
+    /// The main devices in use, to be waited for after the server went away.
+    pub fn mains(&self) -> Mains {
+        let dev = |g: &Group| {
+            (!g.ports.is_empty()).then(|| Dev {
+                name: g.dev.clone(),
+                channels: g.ports.len(),
+            })
+        };
+        Mains {
+            input: dev(&self.main_in),
+            output: dev(&self.main_out),
+        }
     }
 
     /// Release retired program ports once the callback has picked up its new
@@ -1437,6 +1542,32 @@ mod tests {
         );
         assert_eq!(pick_output(&[], "Built-in Audio Analog Stereo"), None);
         assert_eq!(pick_output(&[], ""), None);
+    }
+
+    #[test]
+    fn the_bell_loses_no_ring() {
+        // From before the thread listens, while it sleeps, and the last one.
+        let bell = Arc::new(Bell::default());
+        bell.ring(PORTS);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let b = bell.clone();
+        let t = std::thread::spawn(move || {
+            b.answer();
+            loop {
+                match b.take() {
+                    0 => std::thread::park(),
+                    END => break,
+                    bits => tx.send(bits).unwrap(),
+                }
+            }
+        });
+        assert_eq!(rx.recv(), Ok(PORTS));
+        for _ in 0..1000 {
+            bell.ring(RESTART);
+            assert_eq!(rx.recv(), Ok(RESTART));
+        }
+        bell.ring(END);
+        t.join().unwrap();
     }
 
     #[test]

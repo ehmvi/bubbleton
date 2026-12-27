@@ -69,6 +69,12 @@ pub fn wake() {
     cv.notify_all();
 }
 
+/// Whether a hidden loop would have been woken since the last call.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn take_wake() -> bool {
+    std::mem::take(&mut *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Waits until `wake` is called or `timeout` passes, then clears the wake-up flag.
 fn wait_wake(timeout: Duration) {
     let (lock, cv) = &WAKE;

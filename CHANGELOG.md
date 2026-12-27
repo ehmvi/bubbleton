@@ -11,6 +11,8 @@ What changed in each version of Bubbleton. The format follows
 - A busy or slow disk no longer freezes the window while the session is saved.
 - On Linux, a plugin that is slow or hangs no longer freezes the window at an autosave.
 - On Linux, sessions and presets with slow plugins open faster: up to four plugins load at once.
+- On Linux, sound returns right after the audio server restarts, instead of up to a second or two later,
+  and devices that appear later connect at once with Bubbleton in the tray.
 
 ## [0.5.2] - 2026-12-27
 

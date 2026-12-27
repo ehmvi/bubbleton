@@ -16,6 +16,7 @@ has to keep.
 | `builtin::*` | RL-EQ, RL-2A, Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks, idle parking and device timing |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
+| `audio::wait` | Linux: waits on a helper thread for an audio server that is gone |
 | `audio::programs`, `audio::pw` | strip device identities, optional Linux PipeWire binding, registry, program routing worker and UI snapshot |
 | `midi` | message routing, mapping thread, mapping rules, texts |
 | `plugin::host_thread` | non-realtime plugin calls and timers on a dedicated Linux thread or the AppKit main thread |
@@ -138,7 +139,8 @@ Shared state between threads:
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
    to the window manager (it does not hide). The shell spaces frame starts by at least
    16.6 ms. Idle updates run every 33 ms with a window, once a second in the tray, and
-   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately.
+   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately, and so do
+   an audio server that goes or returns, new devices and new ports of strip devices.
    The app keeps built-in editor state across eframe runs. Editors hold weak device
    references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).
@@ -198,6 +200,13 @@ Shared state between threads:
     - IR Capture gives up when its source disappears or the engine rate or block size changes;
     - audio restarts by itself when the server's sample rate changes, when the server comes back
       or gets its first output device;
+    - on Linux a lost server is waited for on a helper thread (`audio::Wait`), so a server that
+      hangs cannot stop the UI by itself. The thread looks for PipeWire's socket every 25 ms,
+      after 5 s every 100 ms, and opens a client once a second even without one: JACK2 has no
+      such socket, and PipeWire's configuration can name another. Audio starts as soon as the
+      main devices that ran before are back, and otherwise with any output at the next full
+      second. A main device that comes after that is used from the next start of audio on.
+      Starts after a wait are a second apart;
     - on Linux another program may change the buffer size while audio runs, without a restart.
       Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
       The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that

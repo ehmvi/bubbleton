@@ -1396,6 +1396,91 @@ fn z_restart() {
     assert!(recovered, "app did not recover after the daemon came back");
 }
 
+/// A sound card on the private server, whose ports come one by one.
+struct Card {
+    ac: AsyncClient<(), ()>,
+    ports: Vec<Port<Phys>>,
+}
+
+impl Card {
+    fn plug(name: &str) -> Card {
+        let (c, _) = Client::new(name, ClientOptions::NO_START_SERVER).expect("private server reachable");
+        Card {
+            ac: c.activate_async((), ()).unwrap(),
+            ports: vec![],
+        }
+    }
+    fn add(&mut self, port: &str, flags: PortFlags) {
+        self.ports
+            .push(self.ac.as_client().register_port(port, Phys(flags)).unwrap());
+    }
+    fn linked(&self) -> Vec<usize> {
+        self.ports
+            .iter()
+            .map(|p| p.get_connections().unwrap_or_default().len())
+            .collect()
+    }
+}
+
+/// Main devices that are back only seconds after the server, as USB and Bluetooth ones can be:
+/// audio runs with what is there, plays on when they come, and uses them at its next start.
+#[test]
+#[ignore]
+fn z_late_main_devices_change_nothing() {
+    guard();
+    let dir = std::env::var("PW_DIR").expect("PW_DIR = the private-pipewire.sh folder");
+    let server = |cmd: &str| {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/private-pipewire.sh");
+        let done = std::process::Command::new(script).args([cmd, &dir]).output();
+        assert!(done.is_ok_and(|o| o.status.success()), "{cmd}");
+    };
+    let plug = || {
+        let mut card = Card::plug("Card");
+        card.add("playback_FL", PortFlags::IS_INPUT);
+        card.add("playback_FR", PortFlags::IS_INPUT);
+        let mut mic = Card::plug("Mic");
+        mic.add("capture_1", PortFlags::IS_OUTPUT);
+        mic.add("capture_2", PortFlags::IS_OUTPUT);
+        (card, mic)
+    };
+    let runs = |app: &App| {
+        let i = app.audio.as_ref().map(|a| a.info().clone());
+        i.map(|i| (i.out_name, i.out_ch, i.in_ch))
+    };
+    let until = |app: &mut App, what: &str, want: Option<(&str, usize, usize)>| {
+        let want = want.map(|(n, o, i)| (n.to_string(), o, i));
+        let t0 = Instant::now();
+        while runs(app) != want {
+            let late = t0.elapsed() >= Duration::from_secs(10);
+            assert!(!late, "{what}: {:?}, {:?}", runs(app), app.status);
+            run(&mut || app.tick(), 20);
+        }
+    };
+
+    let cards = plug();
+    let mut cfg = probe_cfg();
+    cfg.wasapi_out = "Card".into();
+    cfg.wasapi_in = "Mic".into();
+    let mut app = start_app(vec![track("T1", 0), master()], cfg, vec![]);
+    until(&mut app, "before", Some(("Card", 2, 2)));
+    drop(cards);
+    server("stop");
+    until(&mut app, "loss", None);
+    server("start");
+    until(&mut app, "meantime", Some(("Test Sink", 2, 0)));
+    let node = node_serial();
+    let (card, mic) = plug();
+    run(&mut || app.tick(), 2500);
+    assert_eq!(runs(&app), Some(("Test Sink".into(), 2, 0)));
+    assert_eq!(node_serial(), node, "a new client");
+    assert_eq!((card.linked(), mic.linked()), (vec![0, 0], vec![0, 0]));
+    app.restart_audio();
+    until(&mut app, "after a restart", Some(("Card", 2, 2)));
+    run(&mut || app.tick(), 300);
+    assert_eq!((card.linked(), mic.linked()), (vec![1, 1], vec![1, 1]));
+    stop_app(app);
+}
+
 /// Not a check: keeps a Probe running for `PROBE_SECS` seconds, for runs of the real app under
 /// `tools/run-isolated.sh` with `AUDIO_ENV` naming the private server. Skipped when it is unset.
 #[test]
