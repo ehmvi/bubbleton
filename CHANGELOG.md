@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-28
+
 ### Fixed
 
 - An open window uses far less CPU and graphics power while nothing sounds.
