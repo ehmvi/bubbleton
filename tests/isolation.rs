@@ -111,6 +111,18 @@ fn play_until(dev: &DeviceRef, level: f32) -> Vec<f32> {
     }
 }
 
+/// Plays until the plugin's own sound is there. The first block is not waited for.
+fn settle(dev: &DeviceRef) {
+    let end = Instant::now() + Duration::from_secs(20);
+    block(dev);
+    assert!(dev.imp.settling());
+    while dev.imp.settling() {
+        assert!(Instant::now() < end, "never settled");
+        std::thread::sleep(Duration::from_millis(1));
+        block(dev);
+    }
+}
+
 /// The output moves between two levels in no less than about 5 ms, and never leaves them.
 fn assert_no_click(from: f32, sound: &[f32], low: f32, high: f32) {
     let mut last = from;
@@ -129,6 +141,34 @@ fn wait_health(dev: &DeviceRef, what: &str, ok: impl Fn(&Health) -> bool) {
         block(dev);
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Until the plugin's own sound is there, the device says so: a strip that comes in is silent
+/// until then, and would let the raw input out otherwise. Also while the interface is busy with it.
+#[test]
+fn dry_blocks_are_never_taken_for_the_plugins_sound() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                isolated::poll();
+            }
+        });
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..40 {
+                let dev = rig.load("40");
+                assert!(dev.imp.settling(), "no block ran yet");
+                while dev.imp.settling() {
+                    block(&dev);
+                }
+                let first = block(&dev);
+                assert!(first.iter().all(|x| (x - 0.25).abs() < 1e-6), "{} is dry", first[0]);
+            }
+        }));
+        stop.store(true, Relaxed);
+        ok.unwrap();
+    });
 }
 
 #[test]
@@ -285,6 +325,7 @@ fn a_dead_instrument_is_silent() {
     };
     let dev = rig.load("");
     assert!(dev.imp.is_instrument());
+    settle(&dev);
     assert!(block(&dev).iter().any(|&x| x > 0.4));
     rig.fail(PROCESS, ARMED | SEGV);
     let end = play_until(&dev, 0.0);
@@ -354,6 +395,7 @@ fn a_crash_while_loading_still_gives_a_device() {
     let dev = rig.load("40");
     LATENCY_CHANGED.store(false, Relaxed);
     play_until(&dev, 0.25);
+    assert!(!dev.imp.starting());
     drop(dev);
     // Every time: bypassed, with its state kept for the session.
     rig.fail(LOAD, ARMED | ABORT);
@@ -361,7 +403,12 @@ fn a_crash_while_loading_still_gives_a_device() {
     wait_health(&dev, "crash", |h| matches!(h, Health::Crashed(_)));
     assert_eq!(dev.name, "Test plugin");
     assert_eq!(dev.imp.state(), [0x40]);
+    assert!(
+        !dev.imp.starting(),
+        "a strip must not wait for a plugin that was given up"
+    );
     assert_eq!(play_until(&dev, 1.0).last(), Some(&1.0));
+    assert!(!dev.imp.settling(), "a strip must not wait for a dead plugin");
     rig.fail(0, 0);
     dev.imp.reload();
     play_until(&dev, 0.25);

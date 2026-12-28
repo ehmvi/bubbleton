@@ -169,6 +169,16 @@ fn read_states(
     None
 }
 
+#[cfg(test)]
+impl History {
+    /// Drops the running devices kept for Undo, as leaving them out for long would.
+    pub(super) fn forget_devices(&mut self) {
+        if let Some(c) = &mut self.current {
+            c.pool.clear();
+        }
+    }
+}
+
 impl App {
     pub(super) fn identify_devices(&mut self) {
         let mut seen = HashSet::new();

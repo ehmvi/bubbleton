@@ -6,7 +6,7 @@ use super::widgets::{self, BoxOut, TEXT_PT};
 use super::{Action, App, Cmd, bubble, ops};
 use crate::audio::programs::{self, Dir, OWN_DEVICE};
 use crate::dsp::gain::{FADER_UNITY, fader_db, fader_pos};
-use crate::model::{DB_OFF, Input, Kind, Out, PALETTE, Strip, Target};
+use crate::model::{DB_OFF, Input, Kind, Out, PALETTE, PluginDesc, Strip, Target};
 use eframe::egui;
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -559,7 +559,18 @@ fn show_clipped(app: &mut App, ui: &mut egui::Ui, i: usize, rect: Rect, band: Se
 
     draw_header(app, ui, i, &g);
     draw_routing(app, ui, i, &g, edit, App::strip_sources);
-    if let Some((plugin, what)) = crate::device::warning(&app.chans[i].live) {
+    let c = &app.chans[i];
+    let tell = |p: &PluginDesc, what: &str| (p.name.clone(), what.to_string());
+    let silent = super::app::silent_for(c, &app.missing_plugins)
+        .map(|p| tell(p, "is still loading. This strip is silent until then."));
+    let without = || {
+        let p = super::app::plays_without(c)?;
+        Some(tell(p, "is still loading. This strip plays without it until then."))
+    };
+    if let Some((plugin, what)) = silent
+        .or_else(without)
+        .or_else(|| crate::device::warning(&app.chans[i].live))
+    {
         // The caption above the input is the one line a strip can spare.
         let line = Rect::from_min_max(pos2(g.x0, g.header.max.y), pos2(g.x1, g.in1.min.y));
         painter.rect_filled(line, 0.0, col(if selected { t.strip_sel } else { t.strip_bg }));

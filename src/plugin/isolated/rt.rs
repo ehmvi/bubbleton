@@ -90,6 +90,9 @@ pub fn callback_end() {
 /// The audio side of one device.
 pub struct Audio {
     process: Option<Arc<Process>>,
+    /// It has not given back a block yet. The first one is often late: its thread has no priority
+    /// yet, and the plugin's code and memory are touched for the first time.
+    fresh: bool,
     /// Past input, for the bypass: a ring of `HISTORY` samples per channel.
     history: [Box<[f32]>; 2],
     at: usize,
@@ -119,6 +122,7 @@ impl Audio {
         let ring = || vec![0.0; HISTORY].into_boxed_slice();
         let mut a = Audio {
             process: None,
+            fresh: false,
             history: [ring(), ring()],
             at: 0,
             midi: arrayvec::ArrayVec::new(),
@@ -190,6 +194,7 @@ impl Audio {
         }
         *retired = std::mem::replace(&mut self.process, next.take());
         self.usual = 0;
+        self.fresh = true;
         let replaces = retired.is_some();
         self.midi.clear();
         // A plugin that replaces a dead one is heard once it plays the present, not the silence
@@ -211,6 +216,12 @@ impl Audio {
             self.block(s, &mut l[off..off + m], &mut r[off..off + m], key);
             off += m;
         }
+        let settling = match &self.process {
+            Some(p) if !p.dead.load(Acquire) => self.fresh || self.prime > 0 || self.wet < 1.0,
+            // One may be waiting that [`Self::take_next`] could not take yet.
+            _ => s.next.try_lock().is_none_or(|next| next.is_some()),
+        };
+        s.settling.store(settling, Relaxed);
         let c = CLOCK.get();
         if c.end != 0 && self.done_at <= c.last_end {
             // What came after this device last time, rising at once and falling slowly.
@@ -291,8 +302,13 @@ impl Audio {
         let sent = p.sent.load(Relaxed);
         if p.map.done.load(Acquire) != sent {
             // Still at an earlier block. The watcher was told then.
-            s.late.fetch_add(1, Relaxed);
+            if !self.fresh {
+                s.late.fetch_add(1, Relaxed);
+            }
             return false;
+        }
+        if sent != 0 {
+            self.fresh = false;
         }
         let n = l.len();
         // SAFETY: the last block is done, so the buffers are ours until the next request. They
@@ -335,6 +351,13 @@ impl Audio {
         p.sent.store(id, Release);
         p.map.request.store(id, Release);
         futex_wake(&p.map.request);
+        if self.fresh && clock.end != 0 {
+            // Never waited for: it would cost the strips that already play their block. The watcher
+            // looks after it if it does not come back at all.
+            watcher().wake();
+            return false;
+        }
+        self.fresh = false;
         loop {
             let done = p.map.done.load(Acquire);
             if done == id {

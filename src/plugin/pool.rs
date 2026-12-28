@@ -26,17 +26,28 @@ const THREADS: usize = 2 * WIDTH;
 /// plugin that panics while loading leaves the others to load.
 pub fn load(descs: &[&PluginDesc], sr: f64, max_block: usize) -> Vec<Result<DeviceRef, String>> {
     let results: Vec<_> = descs.iter().map(|_| Mutex::new(None)).collect();
-    let families: Vec<Family> = descs.iter().map(|d| Family::of(d)).collect();
-    let turns = |a: usize, b: usize| families[a].turns(&families[b]);
-    run(descs.len(), &turns, width(), SLOW, &|i| {
-        let loaded = catch_unwind(AssertUnwindSafe(|| device::load(descs[i], sr, max_block)));
-        *results[i].lock() = Some(loaded.unwrap_or_else(|_| Err("Could not load".into())));
-    });
+    load_each(descs, sr, max_block, &|i, loaded| *results[i].lock() = Some(loaded));
     let missed = || Err("Could not load".into());
     results
         .into_iter()
         .map(|r| r.into_inner().unwrap_or_else(missed))
         .collect()
+}
+
+/// [`load`] that hands each result to `done` with its index as soon as it is there, on the thread
+/// that loaded it.
+pub fn load_each(
+    descs: &[&PluginDesc],
+    sr: f64,
+    max_block: usize,
+    done: &(dyn Fn(usize, Result<DeviceRef, String>) + Sync),
+) {
+    let families: Vec<Family> = descs.iter().map(|d| Family::of(d)).collect();
+    let turns = |a: usize, b: usize| families[a].turns(&families[b]);
+    run(descs.len(), &turns, width(), SLOW, &|i| {
+        let loaded = catch_unwind(AssertUnwindSafe(|| device::load(descs[i], sr, max_block)));
+        done(i, loaded.unwrap_or_else(|_| Err("Could not load".into())));
+    });
 }
 
 /// One processor stays free for the audio that may be running.
