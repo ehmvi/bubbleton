@@ -37,13 +37,15 @@ has to keep.
 | `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
 | `ui::history` | undo and redo: whole-mixer snapshots, one checkpoint after each gesture, restore around running devices (matched by runtime device uid) |
 | `ui::spares` | devices that go on in a preset instead of being loaded again |
+| `ui::standby` | plugins that were just switched off, still loaded for 10 minutes (Linux) |
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
 Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; on Linux the reader of plugin states for it; plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
 and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the readers of removed
-plugins' states for undo and of running plugins' states when a preset is chosen).
+plugins' states for undo and of running plugins' states when a preset is chosen, and
+the clearing of plugins that were switched off).
 
 Shared state between threads:
 - `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load and parking option atomics. The audio callback holds
@@ -295,6 +297,19 @@ Shared state between threads:
     - The window waits at most 50 ms for the states of all plugins together (on macOS, where they
       are read on its own thread, no further plugin is asked after that). One that is late,
       crashed before or is known not to answer is loaded again.
+21. **Switched-off plugins stay loaded** (Linux, `ui::standby`): for 10 minutes, so that switching
+    a track, rack, chain or plugin on again is instant. Built-ins load at once and are not kept.
+    - For everything else such a plugin is unloaded: its slot is empty, its settings are in the
+      description, the engine does not know it. Saving, undo and copies need no special case.
+    - It comes back only to a description with its uid and exactly its settings. Any other, say
+      after an undo, is loaded as it says.
+    - It must not play on where it stopped. A worker thread prepares it anew and runs it on
+      silence, faster than real time, until 3 s of its sound were silent: some reverbs keep their
+      tail over a prepare. One that never falls silent, crashed or gave invalid audio is unloaded.
+    - A strip switched on before that ends waits in silence, for 0.3 s at most.
+    - After that nothing runs it. The tick unloads those whose time is up or whose slot is gone.
+    - On macOS plugins run in the program itself and do all but audio on its main thread, where
+      the clearing would hold up the window. They are unloaded at once.
 
 ## 3. Rules for changes
 

@@ -34,6 +34,7 @@ pub mod panels;
 mod perfmon;
 pub mod prefs;
 mod spares;
+mod standby;
 pub mod strip;
 pub mod style;
 pub mod topbar;

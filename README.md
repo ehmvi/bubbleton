@@ -75,7 +75,9 @@ tar -xzf bubbleton-0.5.4-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 - Sidechain from any track, group, return, or clean input.
 - On Linux, pick a running program under **Audio From** or **Audio To** to mix it or let it record a strip.
 - Undo and redo your last 100 changes, and copy, cut, and paste devices or tracks.
-- Turn off a track, rack, or plugin to unload it from RAM until you turn it back on.
+- Turn off a track, rack, or plugin and it uses no CPU. On Linux its plugins stay in RAM for
+  10 minutes, so that turning it back on is instant, and are then unloaded. On macOS they are
+  unloaded at once.
 - Map hardware MIDI controllers with `Ctrl+M`.
 - Switch between built-in dark and light themes, or drop in a custom `.json` theme or an Ableton Live `.ask` theme.
 

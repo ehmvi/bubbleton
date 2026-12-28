@@ -4,6 +4,7 @@
 //! Specs: `app-shell` (order, timing), `engine` section 2.12,
 //! `audio-devices` sections 2.4 and 2.9, `midi` sections 2.5 and 2.6,
 //! `ui-main` section 2.7 (presets), `strip-ops` section 2.10.
+use super::standby::{Found, Standby};
 use super::{App, Channel, DevLoc, spares};
 use crate::audio::{
     Backend,
@@ -193,6 +194,8 @@ pub struct State {
     /// When a `wait` last led to a start.
     #[cfg(target_os = "linux")]
     retried: Option<Instant>,
+    /// Plugins that were switched off and are still loaded.
+    pub(super) standby: Standby,
     /// Since when devices wait to be unloaded until their strip or chain has faded out.
     fading: Option<Instant>,
     /// Ids of strips removed since the engine last installed the strip list. `ops` hands none
@@ -366,6 +369,8 @@ fn rack_status(name: &str, errors: &[String]) -> String {
 /// A plugin that should run is never loaded here, on the UI thread, where a slow one would
 /// freeze the window: `defer` is set for the loader thread to take it. One that failed to
 /// load before is not looked for again: it shows as missing at once.
+/// A plugin that is switched off goes to `standby`, and comes back from there.
+#[allow(clippy::too_many_arguments)]
 fn sync_device(
     desc: &mut PluginDesc,
     dev: Option<&DeviceRef>,
@@ -374,6 +379,7 @@ fn sync_device(
     missing: &mut HashSet<String>,
     failed: &mut Vec<String>,
     defer: &mut bool,
+    standby: &mut Standby,
 ) -> Option<Live> {
     match dev {
         Some(dev) if !wanted && !dev.imp.editor_open() => {
@@ -381,9 +387,15 @@ fn sync_device(
             if !bytes.is_empty() {
                 desc.state = model::hex_encode(&bytes);
             }
+            standby.put(desc, dev);
             Some(Live::Unloaded)
         }
         None if wanted && !device::is_builtin(&desc.path) => {
+            match standby.take(desc, rate) {
+                Found::Ready(dev) => return Some(Live::Dev(dev)),
+                Found::Soon => return None,
+                Found::Nothing => {}
+            }
             if missing.contains(&desc.path) {
                 return Some(Live::Missing(NOT_FOUND.into()));
             }
@@ -983,9 +995,11 @@ impl App {
         let rate = self.rate_block();
         let mut failed = Vec::new();
         let mut defer = false;
+        let mut unloaded = false;
         let cut = self.core.fading.is_some_and(|t| t.elapsed() >= FADE_WAIT);
         let mut fading = false;
         let missing = &mut self.missing_plugins;
+        let standby = &mut self.core.standby;
         for ch in &mut self.chans {
             if ch.live.len() != ch.s.plugins.len() {
                 continue;
@@ -999,7 +1013,7 @@ impl App {
                     let Some(cs) = &mut desc.chains else { continue };
                     for (c, (chain, slots)) in cs.iter_mut().zip(chains).enumerate() {
                         for (p, dev) in chain.plugins.iter_mut().zip(slots) {
-                            if p.is_rack() || (dev.is_none() && missing.contains(&p.path)) {
+                            if p.is_rack() || (dev.is_none() && missing.contains(&p.path) && !standby.holds(p)) {
                                 continue;
                             }
                             let wanted = device::should_load(active, p.enabled, desc.enabled, chain.active);
@@ -1012,10 +1026,11 @@ impl App {
                                 }
                             }
                             if let Some(next) =
-                                sync_device(p, dev.as_ref(), wanted, rate, missing, &mut failed, &mut defer)
+                                sync_device(p, dev.as_ref(), wanted, rate, missing, &mut failed, &mut defer, standby)
                             {
                                 // The state it had goes to the file.
                                 self.core.unsaved |= matches!(next, Live::Unloaded);
+                                unloaded |= matches!(next, Live::Unloaded);
                                 *dev = match next {
                                     Live::Dev(d) => Some(d),
                                     _ => None,
@@ -1035,8 +1050,10 @@ impl App {
                         fading = true;
                         continue;
                     }
-                    if let Some(next) = sync_device(desc, dev, wanted, rate, missing, &mut failed, &mut defer) {
+                    if let Some(next) = sync_device(desc, dev, wanted, rate, missing, &mut failed, &mut defer, standby)
+                    {
                         self.core.unsaved |= matches!(next, Live::Unloaded);
+                        unloaded |= matches!(next, Live::Unloaded);
                         *slot = next;
                         self.need_rebuild = true;
                     }
@@ -1048,6 +1065,8 @@ impl App {
         if !failed.is_empty() {
             self.status = format!("Could not load: {}", failed.join(", "));
         }
+        // The last snapshot for Undo still holds what was unloaded. A new one lets go of it.
+        self.core.history.pending |= unloaded;
         if defer && !self.slots_queued() {
             self.request_load(LoadWhy::Slots(SlotWhy::Edit));
         }
@@ -1122,6 +1141,7 @@ impl App {
         }
         self.need_rebuild = false;
         self.need_sync = false;
+        self.core.standby.tend(&self.chans, self.rate_block());
     }
 
     /// Rebuilds the engine from `chans` now (also prunes MIDI maps of strips that are gone
@@ -1551,6 +1571,8 @@ impl App {
     pub fn shutdown(&mut self) {
         // First, so that nothing that goes wrong below ends the program in the middle of it.
         self.end_autosave();
+        // Their states are in the descriptions. They close while the rest is saved.
+        self.core.standby = Standby::default();
         self.core.programs = programs::Programs::default();
         // What was read so far stands in for a plugin that does not answer below. Nothing more
         // of it is taken: the states read from here on are newer.
@@ -1671,7 +1693,7 @@ impl App {
     }
 
     /// One engine configuration per channel, in strip order.
-    fn build_cfgs(&self) -> Vec<StripCfg> {
+    pub(super) fn build_cfgs(&self) -> Vec<StripCfg> {
         let cfg = |c| strip_cfg(c, self.audio.as_ref(), &self.missing_plugins);
         self.chans.iter().map(cfg).collect()
     }
@@ -1759,12 +1781,13 @@ impl App {
         }
     }
 
-    /// The empty slots that should hold a device, are not known to be missing and whose
-    /// description passes `pick`, in strip and list order.
+    /// The empty slots that should hold a device, are not known to be missing, get none from
+    /// [`Standby`] at the next flush and whose description passes `pick`, in strip and list order.
     fn restore_jobs(&self, pick: impl Fn(&PluginDesc) -> bool) -> Vec<Restored> {
         let mut jobs = Vec::new();
         let missing = &self.missing_plugins;
-        let wanted = |p: &PluginDesc| !p.is_rack() && !missing.contains(&p.path) && pick(p);
+        let wanted =
+            |p: &PluginDesc| !p.is_rack() && !missing.contains(&p.path) && !self.core.standby.holds(p) && pick(p);
         for (strip, ch) in self.chans.iter().enumerate() {
             let Some(live) = live_of(ch) else { continue };
             let strip_id = ch.s.id;
@@ -4500,13 +4523,14 @@ mod tests {
         tick_until(&mut app, |a| !a.loading);
         assert!(play(&app).1 > 0.3);
 
-        // Off, then on again: the plugin was unloaded meanwhile.
+        // Off, then on again, too late for `Standby`: the plugin was unloaded meanwhile.
         app.chans[0].s.active = false;
         app.touch();
         app.tick();
         play(&app);
         app.tick();
         assert!(matches!(app.chans[0].live[0], Live::Unloaded));
+        app.core.standby = Standby::default();
         play(&app);
         let hold = slow::hold("dry-a");
         app.chans[0].s.active = true;
