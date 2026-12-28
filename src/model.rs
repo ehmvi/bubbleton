@@ -57,6 +57,12 @@ pub struct Session {
     /// after a user removes every CLAP folder in Preferences.
     #[serde(default)]
     pub clap_dirs_added: bool,
+    /// Plugin files outside the plugin folders that may load: those the user dropped on the
+    /// window (see `plugin::trust`).
+    pub allowed_plugins: Vec<String>,
+    /// The plugins of a session from before that check were added to `allowed_plugins` once.
+    #[serde(default)]
+    pub plugins_allowed: bool,
     /// Plugin catalogue shown in the browser (result of the last scan).
     pub plugins: Vec<Entry>,
     pub autostart_set: bool,
@@ -585,6 +591,8 @@ impl Default for Session {
             audio: AudioCfg::default(),
             plugin_dirs: default_plugin_dirs(),
             clap_dirs_added: true,
+            allowed_plugins: Vec::new(),
+            plugins_allowed: true,
             plugins: Vec::new(),
             autostart_set: false,
             midi_in: Vec::new(),
