@@ -773,6 +773,7 @@ impl App {
 
     pub(super) fn tick_before_ui(&mut self) {
         self.core.ticks += 1;
+        self.share_trust();
         self.poll_loader();
         #[cfg(target_os = "linux")]
         if self.audio.as_ref().is_some_and(|a| a.server_lost()) {
@@ -1496,10 +1497,7 @@ impl App {
     }
 
     fn session_path(&self) -> std::path::PathBuf {
-        self.core
-            .session_path
-            .clone()
-            .unwrap_or_else(crate::paths::session_file)
+        self.core.session_path.clone().unwrap_or_else(default_session_path)
     }
 
     /// Saves a copy of the session on a thread of its own: a busy disk can take seconds, and
@@ -1614,6 +1612,20 @@ impl App {
             }
             Err(e) => self.status = e,
         }
+    }
+
+    /// Tells the plugin check which folders and files the session allows.
+    fn share_trust(&self) {
+        crate::plugin::trust::share(&self.sess.plugin_dirs, &self.sess.allowed_plugins);
+    }
+
+    /// The user chose this plugin file (dropped it on the window): it may load wherever it is.
+    pub fn allow_plugin(&mut self, path: &str) {
+        if !self.sess.allowed_plugins.iter().any(|p| p == path) {
+            self.sess.allowed_plugins.push(path.to_string());
+            self.dirty = true;
+        }
+        self.share_trust();
     }
 
     /// Append a saved rack to a strip, preserving the unloaded slots of inactive chains.
@@ -2037,6 +2049,7 @@ impl App {
     }
 
     fn spawn_loader(&mut self, why: LoadWhy) {
+        self.share_trust();
         // Before the plugins, so that a slow one holds up its own strip only.
         if AUDIO_FIRST && why == LoadWhy::Start && self.audio.is_none() {
             self.restart_audio();
@@ -2450,6 +2463,21 @@ impl App {
             self.touch();
         }
     }
+}
+
+#[cfg(not(test))]
+fn default_session_path() -> std::path::PathBuf {
+    crate::paths::session_file()
+}
+
+/// The autosave is due after two seconds, in a slow test too. Outside of [`isolated_home`] it
+/// must not reach the session of whoever runs the tests.
+#[cfg(test)]
+fn default_session_path() -> std::path::PathBuf {
+    if std::env::var_os("BUBBLETON_UI_TEST_HOME").is_some() {
+        return crate::paths::session_file();
+    }
+    std::env::temp_dir().join(format!("bubbleton-unit-tests-{}.json", std::process::id()))
 }
 
 /// Run a file-writing test in a child so HOME and the global theme stay private to that test.
@@ -2883,6 +2911,18 @@ mod tests {
         tick_until(&mut app, |a| a.last_midi.is_some());
         assert_eq!(app.chans[0].s, before);
         assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn a_test_app_never_saves_into_the_real_session() {
+        let ours = default_app().session_path();
+        if std::env::var_os("BUBBLETON_UI_TEST_HOME").is_some() {
+            // The child of `isolated_home` has a home folder of its own.
+            assert_eq!(ours, crate::paths::session_file());
+            return;
+        }
+        assert_ne!(ours, crate::paths::session_file());
+        isolated_home();
     }
 
     /// A blank app that saves into a fresh temp folder, never into the user's config.
@@ -5567,6 +5607,10 @@ mod tests {
     /// devices are loaded again.
     #[test]
     fn random_presets_are_the_same_as_after_a_full_load() {
+        // It takes long enough for an autosave.
+        if isolated_home().is_none() {
+            return;
+        }
         let mut rng = 1u32;
         let mut pick = move |n: u32| {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);

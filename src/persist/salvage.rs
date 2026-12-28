@@ -50,7 +50,7 @@ pub(super) fn session(bytes: &[u8]) -> Option<Session> {
     strips(&mut v);
     filter::<model::Map>(&mut v, "maps");
     filter::<Entry>(&mut v, "plugins");
-    for key in ["plugin_dirs", "midi_in", "favs", "hidden_racks"] {
+    for key in ["plugin_dirs", "midi_in", "favs", "hidden_racks", "allowed_plugins"] {
         filter::<String>(&mut v, key);
     }
     mend(&mut v["audio"], &AudioCfg::default());
@@ -60,6 +60,7 @@ pub(super) fn session(bytes: &[u8]) -> Option<Session> {
         strips: Vec::new(),
         // As a file without the field reads.
         clap_dirs_added: false,
+        plugins_allowed: false,
         ..Session::default()
     };
     mend(&mut v, &default);

@@ -187,7 +187,9 @@ pub(super) fn dropped_file(app: &mut App, ctx: &egui::Context, path: &std::path:
             desc
         } else {
             // A file that is not a plugin fails to load and reports "Could not load {path}".
-            PluginDesc::builtin(&path.to_string_lossy(), "")
+            let path = path.to_string_lossy();
+            app.allow_plugin(&path);
+            PluginDesc::builtin(&path, "")
         };
         let target = super::BrowserTarget {
             strip: app.cur,

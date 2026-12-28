@@ -66,6 +66,9 @@ fn read_session(path: &Path) -> (Session, bool, Option<String>) {
         }
         s.clap_dirs_added = true;
     }
+    if !s.plugins_allowed {
+        allow_session_plugins(&mut s);
+    }
     // Choice: a session whose strip order is broken (the preset check fails) gets the default
     // strips, so the mixer always has its Master last; everything else in the file but the
     // maps is kept.
@@ -83,6 +86,25 @@ fn read_session(path: &Path) -> (Session, bool, Option<String>) {
     model::clamp_maps(&mut s.maps);
     let notice = lost.map(|what| notice(what, moved.or_else(|| keep_bad_copy(path, &bytes))));
     (s, existed, notice)
+}
+
+/// A session from before Bubbleton checked where plugins come from keeps every plugin it has:
+/// the user put them there, by dropping them or with a rack or preset.
+fn allow_session_plugins(s: &mut Session) {
+    fn walk(plugins: &[PluginDesc], allowed: &mut Vec<String>) {
+        for p in plugins {
+            if !p.path.is_empty() && !crate::device::is_builtin(&p.path) && !allowed.contains(&p.path) {
+                allowed.push(p.path.clone());
+            }
+            for chain in p.chains.iter().flatten() {
+                walk(&chain.plugins, allowed);
+            }
+        }
+    }
+    for strip in &s.strips {
+        walk(&strip.plugins, &mut s.allowed_plugins);
+    }
+    s.plugins_allowed = true;
 }
 
 /// Status text for a file that lost something on loading.
@@ -764,5 +786,36 @@ mod tests {
         assert_eq!(local_path("/etc/profiles/per-user/$USER/x.so", "/home/ann", ""), None);
         // A rack from before keeps its absolute paths.
         assert_eq!(local_path("/home/ann/.vst3/Comp.vst3", "/home/bo", "bo"), None);
+    }
+
+    /// A session from before the plugin check keeps its plugins, racks included, once. Plugins
+    /// that come later with a rack or preset are not added.
+    #[test]
+    fn older_sessions_keep_their_plugins_loading() {
+        let d = tmp_dir("allowed");
+        let f = d.join("session.json");
+        let mut s = Session::default();
+        let mut rack = PluginDesc::rack();
+        rack.chains.as_mut().unwrap()[0].plugins = vec![PluginDesc::builtin("/a/In Rack.clap", "")];
+        s.strips[0].plugins = vec![
+            PluginDesc::builtin("/a/Mine.vst3", ""),
+            PluginDesc::builtin(model::BUILTIN_UTILITY, ""),
+            rack,
+        ];
+        let mut old = serde_json::to_value(&s).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.remove("allowed_plugins");
+        o.remove("plugins_allowed");
+        std::fs::write(&f, old.to_string()).unwrap();
+        let (mut l, _) = load_session_from(&f);
+        assert_eq!(l.allowed_plugins, ["/a/Mine.vst3", "/a/In Rack.clap"]);
+        assert!(l.plugins_allowed);
+        // Saved and opened again: what a rack brings from now on stays out.
+        l.strips[1].plugins = vec![PluginDesc::builtin("/b/cover.jpg", "")];
+        save_session_to(&f, &l).unwrap();
+        assert_eq!(load_session_from(&f).0.allowed_plugins, l.allowed_plugins);
+        // A new session has nothing to add.
+        assert!(Session::default().plugins_allowed);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

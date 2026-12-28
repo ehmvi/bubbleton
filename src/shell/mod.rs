@@ -576,6 +576,8 @@ pub fn run() {
         return;
     }
     install_signal_handlers();
+    // Before the session can name a plugin.
+    crate::plugin::trust::turn_on();
     // Spec: exact, case-sensitive, any position (the program name is skipped here; it never
     // equals "--tray" in practice).
     let tray_start = std::env::args_os().skip(1).any(|a| a == "--tray");

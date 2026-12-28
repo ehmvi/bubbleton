@@ -318,6 +318,8 @@ pub fn load(desc: &PluginDesc, sr: f64, max_block: usize) -> Result<DeviceRef, S
             },
         )
     } else {
+        // Before any of its code runs, also in a process of its own.
+        crate::plugin::trust::check(path)?;
         let kind = plugin_kind(path);
         #[cfg(target_os = "linux")]
         if crate::plugin::isolated::enabled() {

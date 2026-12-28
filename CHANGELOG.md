@@ -10,9 +10,14 @@ What changed in each version of Bubbleton. The format follows
 
 - An open window uses far less CPU and graphics power while nothing sounds.
 - The IR Loader has smaller CPU peaks with long impulse responses.
+- On NixOS, the editors of plugins such as RNNoise are no longer an empty black window.
 
 ### Security
 
+- A rack or preset from someone else can no longer run a program that came with it. Bubbleton
+  now loads only plugins from your plugin folders, and plugin files you drop on the window. Any
+  other plugin shows as not found, with how to use it. Plugins already in your session keep
+  loading.
 - Saved racks no longer show your user name. Paths in your home folder are saved as `~/…`, and
   paths in your Nix profile name `$USER`, so a rack you share also finds the plugins and impulse
   responses of whoever loads it.

@@ -64,26 +64,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libjack-jackd2-dev
       - name: Install the Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Format, lint, test and rehearse a release locally
-        run: tools/dev.sh check
-      # A Mac runner can take an hour to arrive, so one job does both Mac builds.
-      # The clean copy keeps Cargo's target directory out of the Nix store.
-      - uses: cachix/install-nix-action@v32
-        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
-      - name: Build the flake's package
-        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
-        run: |
-          mkdir "$RUNNER_TEMP/source"
-          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
-          nix build -L "path:$RUNNER_TEMP/source"
-      - name: Check the Mac bundle and launch its headless plugin probe
-        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
-        run: |
-          codesign --verify --strict result/Applications/Bubbleton.app
-          test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
       # Waiting for a second Mac is the slowest part of a release. While the version on main has
       # no tag, build its Mac archive here; release.yml publishes it for the same commit.
+      # It is built before any action from outside GitHub runs in this job, so none of them can
+      # change the app that users download.
       - name: Look for a version to release
         id: version
         if: runner.os == 'macOS' && github.event_name == 'push'
@@ -96,7 +80,7 @@ jobs:
       - name: Build and check the universal app
         if: steps.version.outputs.new == 'true'
         env:
-          # Outside target/, which rust-cache stores.
+          # Outside target/, which rust-cache stores below.
           CARGO_TARGET_DIR: ${{ runner.temp }}/universal
         run: tools/build-macos.sh
       - uses: actions/upload-artifact@v7
@@ -105,6 +89,25 @@ jobs:
           name: bubbleton-universal-macos
           path: dist/*.zip
           if-no-files-found: error
+      # Actions from outside GitHub are pinned to a commit: a tag can be moved to other code.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format, lint, test and rehearse a release locally
+        run: tools/dev.sh check
+      # A Mac runner can take an hour to arrive, so one job does both Mac builds.
+      # The clean copy keeps Cargo's target directory out of the Nix store.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
+      - name: Build the flake's package
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
+          nix build -L "path:$RUNNER_TEMP/source"
+      - name: Check the Mac bundle and launch its headless plugin probe
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
+        run: |
+          codesign --verify --strict result/Applications/Bubbleton.app
+          test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
 
   nix:
     name: Nix package (ubuntu-24.04)
@@ -114,7 +117,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       # path: because Nix cannot open a git repository with SHA-256 object names.
       - name: Build the flake's package
         run: nix build -L "path:$PWD"

@@ -132,6 +132,11 @@ Shared state between threads:
    CLAP factory per path for the process lifetime, even when all instances are off.
    Standard folders and Linux `CLAP_PATH` entries are added once to pre-0.4.6 sessions.
    The `clap_dirs_added` flag prevents adding them again after a user removes them.
+   `plugin::trust` refuses any plugin file outside the plugin folders that the user did not
+   drop on the window (`Session::allowed_plugins`): racks, presets and sessions name plugins
+   by path, and a shared one must not run a file that came with it. The program turns the
+   check on at start; a plugin's own process and tests leave it off. Sessions from before it
+   allow the plugins they hold once (`plugins_allowed`).
 6. **Linux plugin editors** are separate X11 windows (XWayland on Wayland), driven by the plugin
    thread. VST3 gets an `IRunLoop`. CLAP gets the X11 parent, timer and file descriptor
    support. The plugin thread services CLAP callbacks, restarts and parameter flushes
@@ -255,6 +260,8 @@ Shared state between threads:
       failing costs at most one start in 10 minutes. The time is only looked at when it fails.
     - A plugin whose main thread hangs keeps its sound. Calls to it wait 3 s once, then its last
       known state is used.
+    - A process loads the X11 libraries before its plugin. JUCE opens them by name, and on NixOS
+      only Bubbleton's own library path has them; without them the editor is an empty window.
     - Processes start through `posix_spawn`. `fork` would make the mixer's pages copy on write,
       and the audio thread would pay for it.
     - Not covered: damage outside the process (the X server, the GPU driver, files) and
