@@ -1496,10 +1496,7 @@ impl App {
     }
 
     fn session_path(&self) -> std::path::PathBuf {
-        self.core
-            .session_path
-            .clone()
-            .unwrap_or_else(crate::paths::session_file)
+        self.core.session_path.clone().unwrap_or_else(default_session_path)
     }
 
     /// Saves a copy of the session on a thread of its own: a busy disk can take seconds, and
@@ -2452,6 +2449,21 @@ impl App {
     }
 }
 
+#[cfg(not(test))]
+fn default_session_path() -> std::path::PathBuf {
+    crate::paths::session_file()
+}
+
+/// The autosave is due after two seconds, in a slow test too. Outside of [`isolated_home`] it
+/// must not reach the session of whoever runs the tests.
+#[cfg(test)]
+fn default_session_path() -> std::path::PathBuf {
+    if std::env::var_os("BUBBLETON_UI_TEST_HOME").is_some() {
+        return crate::paths::session_file();
+    }
+    std::env::temp_dir().join(format!("bubbleton-unit-tests-{}.json", std::process::id()))
+}
+
 /// Run a file-writing test in a child so HOME and the global theme stay private to that test.
 #[cfg(test)]
 pub(super) fn isolated_home() -> Option<std::path::PathBuf> {
@@ -2883,6 +2895,18 @@ mod tests {
         tick_until(&mut app, |a| a.last_midi.is_some());
         assert_eq!(app.chans[0].s, before);
         assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn a_test_app_never_saves_into_the_real_session() {
+        let ours = default_app().session_path();
+        if std::env::var_os("BUBBLETON_UI_TEST_HOME").is_some() {
+            // The child of `isolated_home` has a home folder of its own.
+            assert_eq!(ours, crate::paths::session_file());
+            return;
+        }
+        assert_ne!(ours, crate::paths::session_file());
+        isolated_home();
     }
 
     /// A blank app that saves into a fresh temp folder, never into the user's config.
@@ -5567,6 +5591,10 @@ mod tests {
     /// devices are loaded again.
     #[test]
     fn random_presets_are_the_same_as_after_a_full_load() {
+        // It takes long enough for an autosave.
+        if isolated_home().is_none() {
+            return;
+        }
         let mut rng = 1u32;
         let mut pick = move |n: u32| {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
