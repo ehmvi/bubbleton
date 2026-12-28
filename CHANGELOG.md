@@ -18,6 +18,9 @@ What changed in each version of Bubbleton. The format follows
   now loads only plugins from your plugin folders, and plugin files you drop on the window. Any
   other plugin shows as not found, with how to use it. Plugins already in your session keep
   loading.
+- Saved racks no longer show your user name. Paths in your home folder are saved as `~/…`, and
+  paths in your Nix profile name `$USER`, so a rack you share also finds the plugins and impulse
+  responses of whoever loads it.
 
 ## [0.5.5] - 2026-12-28
 

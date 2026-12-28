@@ -237,6 +237,29 @@ fn saved_racks() {
     rack.name = "abcdefghij".into();
     rack.chains.as_mut().unwrap()[1].plugins[0].sidechain = None;
     assert_eq!(persist::load_rack_desc(&path).unwrap(), rack);
+
+    // A rack to share names neither the home folder nor the user, and loads with the reader's.
+    let home = std::env::var("HOME").unwrap();
+    // SAFETY: this test program changes the environment in this test only.
+    unsafe { std::env::set_var("USER", "someone") };
+    let chain = &mut rack.chains.as_mut().unwrap()[0].plugins;
+    chain.push(PluginDesc::builtin(&format!("{home}/.vst3/Comp.vst3"), "Comp"));
+    chain.push(PluginDesc::builtin(
+        "/etc/profiles/per-user/someone/lib/clap/Eq.clap",
+        "Eq",
+    ));
+    let ir = bubbleton::builtin::irloader::IrLoader::picked_state(Path::new(&format!("{home}/Rooms/Hall.wav")));
+    let mut loader = PluginDesc::builtin(model::BUILTIN_IRLOADER, "IR Loader");
+    loader.state = model::hex_encode(&ir);
+    chain.push(loader);
+    let path = persist::save_rack("Shared", &rack).unwrap();
+    let text = read(&path);
+    let hidden = [home.as_str(), "someone", &model::hex_encode(home.as_bytes())];
+    assert!(hidden.iter().all(|h| !text.contains(h)), "{text}");
+    assert!(text.contains(r#""path": "~/.vst3/Comp.vst3""#), "{text}");
+    assert!(text.contains(r#""path": "/etc/profiles/per-user/$USER/lib/clap/Eq.clap""#));
+    rack.name = "Shared".into();
+    assert_eq!(persist::load_rack_desc(&path).unwrap(), rack);
 }
 
 fn imported_themes(d: &Path) {

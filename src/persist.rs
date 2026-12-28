@@ -335,6 +335,57 @@ pub fn clean_rack_name(name: &str) -> String {
     clean_preset_name(name.trim())
 }
 
+/// Racks are made to be shared. The paths they hold name the home folder as `~` and the user in a
+/// Nix profile as `$USER`, so they show neither, and load with the reader's own.
+fn shared_path(path: &str, home: &str, user: &str) -> Option<String> {
+    let home = home.trim_end_matches('/');
+    if !home.is_empty()
+        && let Some(rest) = path.strip_prefix(home).filter(|rest| rest.starts_with('/'))
+    {
+        return Some(format!("~{rest}"));
+    }
+    let profile = format!("{NIX_PROFILES}{user}/");
+    let rest = path.strip_prefix(&profile).filter(|_| !user.is_empty())?;
+    Some(format!("{NIX_PROFILES}$USER/{rest}"))
+}
+
+/// [`shared_path`] the other way round.
+fn local_path(path: &str, home: &str, user: &str) -> Option<String> {
+    let home = home.trim_end_matches('/');
+    if let Some(rest) = path.strip_prefix("~/").filter(|_| !home.is_empty()) {
+        return Some(format!("{home}/{rest}"));
+    }
+    let rest = path
+        .strip_prefix(&format!("{NIX_PROFILES}$USER/"))
+        .filter(|_| !user.is_empty())?;
+    Some(format!("{NIX_PROFILES}{user}/{rest}"))
+}
+
+/// Per-user Nix profiles, by user name (NixOS `users.users.<name>.packages`).
+const NIX_PROFILES: &str = "/etc/profiles/per-user/";
+
+/// Changes every path of `rack` with `f`: those of its plugins and of IR Loader files.
+fn map_rack_paths(rack: &mut PluginDesc, f: &dyn Fn(&str) -> Option<String>) {
+    if let Some(path) = f(&rack.path) {
+        rack.path = path;
+    }
+    if rack.path == model::BUILTIN_IRLOADER
+        && let Some(state) = crate::builtin::irloader::map_state_path(&model::hex_decode(&rack.state), f)
+    {
+        rack.state = model::hex_encode(&state);
+    }
+    for chain in rack.chains.iter_mut().flatten() {
+        for plugin in &mut chain.plugins {
+            map_rack_paths(plugin, f);
+        }
+    }
+}
+
+fn home_and_user() -> (String, String) {
+    let var = |k| std::env::var(k).unwrap_or_default();
+    (var("HOME"), var("USER"))
+}
+
 /// Save a bare rack description, including its stored plugin states.
 pub fn save_rack(name: &str, rack: &PluginDesc) -> Result<PathBuf, String> {
     let clean = clean_rack_name(name);
@@ -344,7 +395,10 @@ pub fn save_rack(name: &str, rack: &PluginDesc) -> Result<PathBuf, String> {
     let dir = paths::racks_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{clean}.bubbletonrack"));
-    let bytes = serde_json::to_vec_pretty(rack).map_err(|e| e.to_string())?;
+    let mut rack = rack.clone();
+    let (home, user) = home_and_user();
+    map_rack_paths(&mut rack, &|p| shared_path(p, &home, &user));
+    let bytes = serde_json::to_vec_pretty(&rack).map_err(|e| e.to_string())?;
     write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -357,6 +411,8 @@ pub fn load_rack_desc(path: &Path) -> Result<PluginDesc, String> {
     if rack.chains.is_none() {
         return Err("Not a Bubbleton rack".into());
     }
+    let (home, user) = home_and_user();
+    map_rack_paths(&mut rack, &|p| local_path(p, &home, &user));
     // The rack goes into a strip unchecked: its gains must be in range and finite, or the next
     // session save writes `null` and the session after it no longer loads.
     model::clamp_chains(std::slice::from_mut(&mut rack));
@@ -692,6 +748,44 @@ mod tests {
         std::fs::write(&f, b"garbage").unwrap();
         assert!(load_scan_cache_from(&f).is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rack_paths_name_no_home_folder_or_user() {
+        let (home, user) = ("/home/ann", "ann");
+        for (local, shared, theirs) in [
+            (
+                "/home/ann/.vst3/Comp.vst3",
+                "~/.vst3/Comp.vst3",
+                "/Users/bo/.vst3/Comp.vst3",
+            ),
+            (
+                "/etc/profiles/per-user/ann/lib/vst3/Eq.vst3",
+                "/etc/profiles/per-user/$USER/lib/vst3/Eq.vst3",
+                "/etc/profiles/per-user/bo/lib/vst3/Eq.vst3",
+            ),
+        ] {
+            assert_eq!(shared_path(local, home, user).as_deref(), Some(shared));
+            assert_eq!(local_path(shared, home, user).as_deref(), Some(local));
+            // Another reader gets their own, with or without a slash after the home folder.
+            assert_eq!(local_path(shared, "/Users/bo/", "bo").as_deref(), Some(theirs));
+        }
+        for kept in [
+            "/home/anna/.vst3/Comp.vst3",
+            "/home/ann",
+            "/usr/lib/vst3/Comp.vst3",
+            "/etc/profiles/per-user/annie/lib/vst3/Eq.vst3",
+            "builtin:eq",
+            "",
+        ] {
+            assert_eq!(shared_path(kept, home, user), None, "{kept}");
+        }
+        // Without a home folder or user, nothing is changed either way.
+        assert_eq!(shared_path("/home/ann/x.so", "", ""), None);
+        assert_eq!(local_path("~/x.so", "", ""), None);
+        assert_eq!(local_path("/etc/profiles/per-user/$USER/x.so", "/home/ann", ""), None);
+        // A rack from before keeps its absolute paths.
+        assert_eq!(local_path("/home/ann/.vst3/Comp.vst3", "/home/bo", "bo"), None);
     }
 
     /// A session from before the plugin check keeps its plugins, racks included, once. Plugins
