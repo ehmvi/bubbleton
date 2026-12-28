@@ -8,14 +8,49 @@ What changed in each version of Bubbleton. The format follows
 
 ### Fixed
 
-- On Linux, sessions and presets with slow plugins open faster: up to four plugins load at once.
 - On Linux, sound starts as soon as Bubbleton opens. Each track comes in when its own plugins are
   loaded, so one slow plugin no longer holds up the whole mixer.
 - A track is silent while its plugins load, after a preset, an undo or switching it on. Until now
   it could let the unprocessed microphone through. A plugin that takes longer than 10
   seconds no longer keeps it silent: the track plays without it until it is loaded.
+- Tracks, groups, returns and Main play on without a gap when you switch to a preset that has them
+  with the same plugins and settings, and a fader that differs moves there without a click. Plugins
+  both presets have are not loaded again.
 - On Linux, a track, rack or plugin that was switched off comes back at once when you switch it on
   again within 10 minutes. After that its plugins are unloaded to free memory, as before.
+
+## [0.5.4] - 2026-12-27
+
+### Fixed
+
+- On Linux, choosing another buffer size interrupts the sound for a shorter time.
+- With Bubbleton in the tray, a track switched on by MIDI gets its effects right away. Until now the
+  unprocessed microphone could be heard for up to a second.
+- On Linux, a plugin that crashes or freezes again after running well for 10 minutes is started again.
+  Until now it was only started again once, and a crash hours later left it bypassed.
+
+## [0.5.3] - 2026-12-27
+
+### Fixed
+
+- A busy or slow disk no longer freezes the window while the session is saved.
+- On Linux, a plugin that is slow or hangs no longer freezes the window at an autosave.
+- On Linux, sessions and presets with slow plugins open faster: up to four plugins load at once.
+- On Linux, sound returns right after the audio server restarts, instead of up to a second or two later,
+  and devices that appear later connect at once with Bubbleton in the tray.
+- On Linux, a main input or output that belongs to another audio program is no longer missed when audio
+  restarts, which left the input silent until the next restart.
+
+## [0.5.2] - 2026-12-27
+
+### Fixed
+
+- The RL-EQ uses much less CPU in Linear Phase mode, and dragging a band no longer causes CPU peaks
+  that could interrupt the sound at high sample rates.
+- Tracks that play nothing use less CPU.
+- On Linux, scanning plugins no longer makes the sound drop out, and finds them up to four times
+  faster.
+- Editing a mixer with many tracks uses less CPU.
 
 ## [0.5.1] - 2026-12-26
 

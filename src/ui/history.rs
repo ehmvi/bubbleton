@@ -4,6 +4,7 @@ use super::{App, Channel, app::sync_builtin_states, ops};
 use crate::device::{self, DeviceRef, Live};
 use crate::model::{self, Map, PluginDesc, Strip, Target};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEPTH: usize = 100;
@@ -132,6 +133,50 @@ impl Snapshot {
     }
 }
 
+impl History {
+    /// Gives every device of `chans` an identity of its own.
+    pub(super) fn identify(&mut self, chans: &mut [Channel]) {
+        let mut seen = HashSet::new();
+        let next = &mut self.next_id;
+        for ch in chans {
+            visit(&mut ch.s.plugins, &mut |d| {
+                if d.uid == 0 || !seen.insert(d.uid) {
+                    loop {
+                        *next = next.wrapping_add(1);
+                        if *next != 0 && seen.insert(*next) {
+                            d.uid = *next;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// These plugins of the current snapshot now run in another mixer: the snapshot keeps the
+    /// `state` (hex) they left it with, whatever is changed on them from here on.
+    pub(super) fn hand_over(&mut self, devs: &[(DeviceRef, String)]) {
+        let Some(Snapshot { entry, pool }) = &mut self.current else {
+            return;
+        };
+        let mut states = HashMap::new();
+        pool.retain(|&uid, dev| match devs.iter().find(|(d, _)| Arc::ptr_eq(d, dev)) {
+            Some((_, state)) => {
+                states.insert(uid, state);
+                false
+            }
+            None => true,
+        });
+        for s in &mut entry.strips {
+            visit(&mut s.plugins, &mut |d| {
+                if let Some(state) = states.get(&d.uid) {
+                    d.state.clone_from(state);
+                }
+            });
+        }
+    }
+}
+
 /// The states of removed plugins, for an entry that brings them back. On Linux a helper
 /// thread reads them, and the entry's stored states (those of the last save) stand in for
 /// any that never come. On macOS plugin calls run on the main thread, which is this one, so
@@ -181,21 +226,7 @@ impl History {
 
 impl App {
     pub(super) fn identify_devices(&mut self) {
-        let mut seen = HashSet::new();
-        let next = &mut self.core.history.next_id;
-        for ch in &mut self.chans {
-            visit(&mut ch.s.plugins, &mut |d| {
-                if d.uid == 0 || !seen.insert(d.uid) {
-                    loop {
-                        *next = next.wrapping_add(1);
-                        if *next != 0 && seen.insert(*next) {
-                            d.uid = *next;
-                            break;
-                        }
-                    }
-                }
-            });
-        }
+        self.core.history.identify(&mut self.chans);
     }
 
     pub(super) fn begin_edits(&mut self) {
@@ -204,9 +235,18 @@ impl App {
         }
     }
 
+    /// Passes a new edit on to the undo history and to the next save, once: the history would
+    /// otherwise copy the whole mixer in every frame until that save.
+    pub(super) fn note_edits(&mut self) {
+        if std::mem::take(&mut self.dirty) {
+            self.core.history.pending = true;
+            self.core.unsaved = true;
+        }
+    }
+
     pub(super) fn finish_edits(&mut self, busy: bool) {
+        self.note_edits();
         let h = &mut self.core.history;
-        h.pending |= self.dirty;
         let quiet = |change: Option<Instant>, period| change.is_none_or(|t| t.elapsed() >= period);
         if h.pending
             && !busy
@@ -293,8 +333,10 @@ impl Entry {
     fn restore(mut self, app: &mut App, pool: &HashMap<u64, DeviceRef>, redo: bool) {
         if let Some(rx) = self.reading.take() {
             let mut states = HashMap::new();
+            // A plugin may first have to answer an autosave that asked before.
+            let wait = STATE_WAIT * (1 + u32::from(app.reading_states()));
             // Ends when every state came (the reader is done) or one took too long.
-            while let Ok((uid, state)) = rx.recv_timeout(STATE_WAIT) {
+            while let Ok((uid, state)) = rx.recv_timeout(wait) {
                 states.insert(uid, state);
             }
             for s in &mut self.strips {
@@ -429,7 +471,6 @@ impl Entry {
 mod tests {
     use super::*;
     use crate::model::Session;
-    use std::sync::Arc;
 
     #[test]
     fn drag_midi_and_history_limit() {
@@ -445,6 +486,7 @@ mod tests {
         assert_eq!(app.core.history.undo.len(), 1);
         app.core.history.midi_change = Some(Instant::now());
         app.chans[0].s.pan = 0.1;
+        app.touch();
         app.finish_edits(false);
         assert_eq!(app.core.history.undo.len(), 1);
         app.core.history.midi_change = Some(Instant::now() - Duration::from_secs(1));
@@ -456,6 +498,95 @@ mod tests {
         }
         assert_eq!(app.core.history.undo.len(), DEPTH);
         assert_eq!(app.core.history.undo[0].strips[0].name, "9");
+    }
+
+    /// The mixer is copied once for each gesture, however long the edit then waits for its save.
+    #[test]
+    fn a_gesture_is_copied_once() {
+        // A new snapshot is made before the old one goes, so its list has another address.
+        let taken = |app: &App| app.core.history.current.as_ref().unwrap().entry.strips.as_ptr();
+        let mut app = App::blank(Session::default());
+        app.last_save = Instant::now() + Duration::from_secs(3600);
+        app.begin_edits();
+        let start = taken(&app);
+        for i in 1..=4 {
+            app.tick_before_ui();
+            app.chans[0].s.vol = -(i as f32);
+            app.touch();
+            app.finish_edits(true);
+        }
+        assert_eq!(taken(&app), start, "the button is held");
+        app.finish_edits(false);
+        let released = taken(&app);
+        assert_ne!(released, start);
+        for _ in 0..5 {
+            app.tick();
+            assert_eq!(taken(&app), released);
+        }
+        assert!(app.unsaved());
+        assert_eq!(app.core.history.undo.len(), 1);
+    }
+
+    /// Looking once after each gesture finds the same undo and redo steps as looking again in
+    /// every frame until the edit is saved.
+    #[test]
+    fn one_look_finds_the_same_steps() {
+        use crate::ui::{Action, Cmd};
+        let new = || {
+            let mut app = App::blank(Session::default());
+            app.chans[0].s.plugins = vec![PluginDesc::builtin(model::BUILTIN_LIMITER, "Limiter")];
+            app.chans[0].live = device::load_chain(&app.chans[0].s.plugins, 48000.0, 128, &mut Vec::new());
+            app.begin_edits();
+            app
+        };
+        let mut apps = [new(), new()];
+        let mut rng = 1u32;
+        let mut most = 0;
+        for step in 0..2000 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let (what, v) = (rng >> 28, (rng >> 20 & 0xff) as f32 / 8.0);
+            // The button is down in 7 of 10 frames.
+            let busy = step % 10 < 7;
+            for (app, every_frame) in apps.iter_mut().zip([false, true]) {
+                match what {
+                    0..=3 => app.chans[0].s.vol = -v,
+                    4 => app.chans[1].s.pan = v / 32.0,
+                    5 => {
+                        if let Live::Dev(d) = &app.chans[0].live[0] {
+                            d.imp.params()[0].set(v / 4.0);
+                        }
+                    }
+                    6 => {
+                        app.chans[1].s.name = step.to_string();
+                        // Never quiet by itself, so the speed of the test does not matter.
+                        app.core.history.midi_change = Some(Instant::now() + Duration::from_secs(3600));
+                    }
+                    7 | 8 => app.core.history.midi_change = None,
+                    9 if !busy => ops::exec(app, Cmd::Action(Action::InsertAudio, 0)),
+                    10 if !busy && app.n_tracks() > 1 => ops::exec(app, Cmd::DeleteStrip(1)),
+                    11 | 12 if !busy => app.undo_redo(false),
+                    13 if !busy => app.undo_redo(true),
+                    14 => app.core.unsaved = false,
+                    _ => {}
+                }
+                if what <= 6 {
+                    app.touch();
+                }
+                app.core.history.pending |= every_frame && app.unsaved();
+                app.finish_edits(busy);
+            }
+            let [a, b] = &apps;
+            let (ha, hb) = (&a.core.history, &b.core.history);
+            assert_eq!(
+                (ha.undo.len(), ha.redo.len()),
+                (hb.undo.len(), hb.redo.len()),
+                "step {step}"
+            );
+            let strips = |app: &App| app.chans.iter().map(|c| comparable(&c.s)).collect::<Vec<_>>();
+            assert_eq!(strips(a), strips(b), "step {step}");
+            most = most.max(ha.undo.len());
+        }
+        assert!(most > 10, "only {most} steps");
     }
 
     /// One wheel turn on an RL-EQ band changes the device every frame without a held button:
