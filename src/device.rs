@@ -134,6 +134,11 @@ pub trait Processor: Send + Sync {
     }
     /// State bytes as stored (hex-encoded) in `PluginDesc::state`.
     fn state(&self) -> Vec<u8>;
+    /// Whether a plugin that answers reported an edit since its state was last read. True when
+    /// that is not known.
+    fn edited(&self) -> bool {
+        true
+    }
     /// The state as the device has it now. `None` from a plugin that does not answer, or that
     /// crashed before: [`Self::state`] then gives the last known one.
     fn fresh_state(&self) -> Option<Vec<u8>> {
@@ -535,10 +540,15 @@ fn fill_slots<'d>(
 
 /// Copies the current state of every live device into its description (`state` as lower-case
 /// hex). `descs` and `live` are parallel. Missing and unloaded devices keep their stored state.
-pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) {
+/// True when a state changed.
+pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) -> bool {
+    let mut changed = false;
     for (d, dev) in pairs(descs, live) {
-        d.state = crate::model::hex_encode(&dev.imp.state());
+        let state = crate::model::hex_encode(&dev.imp.state());
+        changed |= d.state != state;
+        d.state = state;
     }
+    changed
 }
 
 /// Every live device of a chain with the description it belongs to, devices inside racks

@@ -52,6 +52,14 @@ impl Block {
         self.first.index() + self.count
     }
 
+    /// The top-level devices of the strip that it lies in: itself, or the rack around it.
+    pub(super) fn roots(self) -> std::ops::Range<usize> {
+        match self.first.chain {
+            Some(_) => self.first.dev..self.first.dev + 1,
+            None => self.first.index()..self.end(),
+        }
+    }
+
     pub(in crate::ui) fn contains(self, loc: DevLoc) -> bool {
         self.first.same_list(loc) && (self.first.index()..self.end()).contains(&loc.index())
     }

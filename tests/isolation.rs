@@ -7,6 +7,7 @@ use bubbleton::device::{self, DeviceRef, Health};
 use bubbleton::model::PluginDesc;
 use bubbleton::plugin::clap::{LATENCY_CHANGED, PLUGIN_EDITED};
 use bubbleton::plugin::isolated;
+use bubbleton::ui::App;
 use common::{build_clap, realtime::without_allocating};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ const ABORT: u32 = 2;
 const EXIT: u32 = 3;
 const HEAP: u32 = 4;
 const LOOP: u32 = 5;
+const LATE: u32 = 8;
 const ARMED: u32 = 0x100;
 
 /// A folder with one copy of the test plugin. Tests take turns: health and edits are global.
@@ -281,12 +283,8 @@ fn a_reload_by_hand_leaves_the_automatic_restart() {
     play_until(&dev, 0.25);
 }
 
-/// A logout sends SIGTERM to all processes. The mixer must still get the plugins' last edits.
-#[test]
-fn a_plugin_outlives_the_signals_of_a_logout() {
-    let Some(rig) = Rig::new("Hostile.clap") else { return };
-    let dev = rig.load("40");
-    play_until(&dev, 0.25);
+/// Sends a signal to every plugin process. Returns how many there are.
+fn signal_plugins(signal: libc::c_int) -> usize {
     let me = std::process::id().to_string();
     let mut told = 0;
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -295,12 +293,23 @@ fn a_plugin_outlives_the_signals_of_a_logout() {
         // "pid (name) state parent ..."
         let parent = stat.rsplit(") ").next().and_then(|s| s.split(' ').nth(1));
         if parent == Some(me.as_str()) {
-            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-                // SAFETY: a child of this test.
-                unsafe { libc::kill(name.parse().unwrap(), signal) };
-            }
+            // SAFETY: a child of this test.
+            unsafe { libc::kill(name.parse().unwrap(), signal) };
             told += 1;
         }
+    }
+    told
+}
+
+/// A logout sends SIGTERM to all processes. The mixer must still get the plugins' last edits.
+#[test]
+fn a_plugin_outlives_the_signals_of_a_logout() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let dev = rig.load("40");
+    play_until(&dev, 0.25);
+    let mut told = 0;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        told += signal_plugins(signal);
     }
     assert!(told > 0);
     std::thread::sleep(Duration::from_millis(100));
@@ -348,6 +357,21 @@ fn a_frozen_main_thread_keeps_the_sound() {
     dev.imp.reload();
     play_until(&dev, 1.0);
     play_until(&dev, 0.25);
+    assert_eq!(dev.imp.health(), Health::Running);
+}
+
+/// The interface may ask for a state while an autosave is reading it. A plugin that is only slow
+/// then still has all its time for each of them.
+#[test]
+fn a_slow_plugin_answers_two_callers() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let dev = rig.load("40");
+    rig.fail(STATE, ARMED | LATE);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| assert_eq!(dev.imp.state(), [0x40]));
+        }
+    });
     assert_eq!(dev.imp.health(), Health::Running);
 }
 
@@ -411,6 +435,8 @@ fn midi_sidechain_state_latency_and_edits_cross_over() {
     let mut desc = rig.desc("02ab");
     desc.name.clear();
     desc.cid = "org.example.gain".into();
+    // Its process is counted below, without that of the test before.
+    isolated::wait_closed();
     let dev = device::load(&desc, RATE, 4).unwrap();
     assert_eq!((dev.name.as_str(), dev.cid.as_str()), ("Gain", "org.example.gain"));
     let wait = |what: &str, ok: &dyn Fn() -> bool| {
@@ -452,7 +478,23 @@ fn midi_sidechain_state_latency_and_edits_cross_over() {
     dev.imp.midi(&[[0xb0, 3, 0]]);
     dev.imp.process(&mut l[..4], &mut r[..4]);
     wait("edit", &|| PLUGIN_EDITED.load(Relaxed));
+    assert!(dev.imp.edited());
     assert_eq!(dev.imp.state(), [5, 0xab]);
+    assert!(!dev.imp.edited(), "read since");
+    // An edit whose state cannot be read is told again once the plugin answers.
+    dev.imp.midi(&[[0xb0, 3, 0]]);
+    dev.imp.process(&mut l[..4], &mut r[..4]);
+    wait("second edit", &|| dev.imp.edited());
+    assert_eq!(signal_plugins(libc::SIGSTOP), 1);
+    assert_eq!(dev.imp.state(), [5, 0xab]);
+    assert_eq!(dev.imp.health(), Health::NotAnswering);
+    assert!(!dev.imp.edited(), "nothing to gain from asking");
+    PLUGIN_EDITED.store(false, Relaxed);
+    signal_plugins(libc::SIGCONT);
+    wait("the edit again", &|| PLUGIN_EDITED.load(Relaxed));
+    assert!(dev.imp.edited());
+    assert_eq!(dev.imp.state(), [5, 0xab]);
+    assert!(!dev.imp.edited());
     // Dropping the device closes the plugin in order: the last letter is its destroy call.
     drop(dev);
     let asked = Instant::now();
@@ -460,4 +502,80 @@ fn midi_sidechain_state_latency_and_edits_cross_over() {
     assert!(asked.elapsed() < Duration::from_secs(2));
     let trace = std::fs::read_to_string(rig.dir.join("Gain.CLAP.events")).unwrap();
     assert!(trace.ends_with("DX\n"), "{trace:?}");
+}
+
+/// A plugin that crashes or hangs while an autosave reads its state costs neither the window its
+/// ticks nor the session anything. In a process of its own, with a home of its own to save to.
+#[test]
+fn an_autosave_survives_the_plugin_it_reads() {
+    const HOME: &str = "BUBBLETON_ISOLATION_TEST_HOME";
+    let Some(home) = std::env::var_os(HOME).map(PathBuf::from) else {
+        // Other tests signal every child of this process.
+        let _turn = TURN.lock();
+        let home = std::env::temp_dir().join(format!("bubbleton-autosave-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_autosave_survives_the_plugin_it_reads"])
+            .env(HOME, &home)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+        assert!(status.success());
+        return;
+    };
+    let file = bubbleton::paths::session_file();
+    assert!(file.starts_with(&home), "{file:?} is not this test's");
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    for hangs in [false, true] {
+        let mut app = App::blank(Default::default());
+        let dev = rig.load("40");
+        let ch = &mut app.chans[0];
+        // The session has an older state than the last known one, which the failed read gives.
+        ch.s.plugins = vec![rig.desc("41")];
+        ch.live = vec![device::Live::Dev(dev.clone())];
+        app.rebuild_engine();
+        // Playing, so that the crash is seen as that of a running plugin.
+        play_until(&dev, 0.25);
+        let name = format!("hangs: {hangs}");
+        app.chans[0].s.name.clone_from(&name);
+        app.dirty = true;
+        app.last_save = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        if hangs {
+            assert_eq!(signal_plugins(libc::SIGSTOP), 1);
+        } else {
+            rig.fail(STATE, SEGV);
+        }
+        PLUGIN_EDITED.store(true, Relaxed);
+        let saved = || {
+            let (s, _) = bubbleton::persist::load_session_from(&file);
+            (s.strips[0].name == name).then(|| s.strips[0].plugins[0].state.clone())
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut state = None;
+        while state.is_none()
+            || app.chans[0].s.plugins[0].state != "40"
+            || dev.imp.health() == Health::Running && dev.imp.past_crash().is_none()
+        {
+            assert!(Instant::now() < end, "{name}: {state:?}, {:?}", dev.imp.health());
+            let before = dev.imp.health();
+            app.tick();
+            // The plugin was still being waited for when the tick had returned.
+            if state.is_none() {
+                state = saved();
+                assert!(!hangs || state.is_none() || before == Health::Running, "{name}");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.unwrap(), "41", "{name}: saved without waiting");
+        if hangs {
+            signal_plugins(libc::SIGCONT);
+        }
+        wait_health(&dev, &name, |h| *h == Health::Running);
+        assert_eq!(dev.imp.state(), [0x40]);
+        app.shutdown();
+        assert_eq!(saved().unwrap(), "40", "{name}");
+    }
 }

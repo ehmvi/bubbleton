@@ -16,6 +16,7 @@ has to keep.
 | `builtin::*` | RL-EQ, RL-2A, Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks, idle parking and device timing |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
+| `audio::wait` | Linux: waits on a helper thread for an audio server that is gone |
 | `audio::programs`, `audio::pw` | strip device identities, optional Linux PipeWire binding, registry, program routing worker and UI snapshot |
 | `midi` | message routing, mapping thread, mapping rules, texts |
 | `plugin::host_thread` | non-realtime plugin calls and timers on a dedicated Linux thread or the AppKit main thread |
@@ -34,12 +35,12 @@ has to keep.
 | `ui::eq` | RL-EQ tile and editor window: graph, band bar and box, numeric fields, top and bottom bars, the editor's own undo |
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
 | `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
-| `ui::history` | undo and redo: whole-mixer snapshots, checkpoints after each gesture, restore around running devices (matched by runtime device uid) |
+| `ui::history` | undo and redo: whole-mixer snapshots, one checkpoint after each gesture, restore around running devices (matched by runtime device uid) |
 | `ui::spares` | devices that go on in a preset instead of being loaded again |
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
-Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (plugin loader for
+Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; on Linux the reader of plugin states for it; plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
 and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the readers of removed
 plugins' states for undo and of running plugins' states when a preset is chosen).
@@ -54,12 +55,17 @@ Shared state between threads:
   an edit only commits the settings and the latency, so a drag frame never waits for a
   Linear Phase build. The audio thread tries to swap the newest plan at a block boundary,
   leaving old buffers for the builder to drop.
-  Both sides of the linear-phase crossfade read the same input history. The UI computes
+  A new linear-phase kernel first builds its FFT blocks, spread over 128 samples, while the
+  old one plays on; its crossfade starts 128 to 255 samples after the pickup, during a drag
+  right as the last one ends, and the audio latency does not change. Both sides of the crossfade read the same input history. The UI computes
   spectra from a post-EQ `MonoRing` and reads atomic band gains and output peaks.
 - `Arc<Meter>` per strip holds atomic levels and the parked flag. The engine counts quiet
   frames at both ends of the chain before the fader. After 30 seconds it skips the chain
   and feeds zeros to the sidechain histories. Audio, MIDI events, held notes and
   `Processor::is_busy` (learning or capturing) keep the chain running.
+  A strip whose audio is exactly zero at the input or after its chain, parked or not, also skips
+  the fader, the K-weighting filters (once their tail is gone) and summing. The result is the same
+  to the last bit: `RtStrip::zeros` tells the next bus that zeros were left out of its sum.
 - `Arc<midi::Shared>`: mapping copy, Map Mode flag, UI queue.
 - `shell::{QUIT, SHOW, HIDE, STUCK}` flags.
 
@@ -134,7 +140,9 @@ Shared state between threads:
    close button and "Hide to Tray" both hide; only "Quit Bubbleton" quits. Minimising is left
    to the window manager (it does not hide). The shell spaces frame starts by at least
    16.6 ms. Idle updates run every 33 ms with a window, once a second in the tray, and
-   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately.
+   every 50 ms during plugin loading. Show and Quit wake the hidden loop immediately, and so do
+   an audio server that goes or returns, new devices, new ports of strip devices and a MIDI
+   message mapped to a switch, as only the tick loads the devices of a strip that was off.
    The app keeps built-in editor state across eframe runs. Editors hold weak device
    references and reopen only for instances still in a strip or rack.
 8. **No update check** and no "Update available" link (no network access at all).
@@ -152,6 +160,22 @@ Shared state between threads:
 14. **Safety and robustness**:
     - an unreadable or unparsable `session.json` is kept as `session.json.bad`; all files are
       written through a temporary file, `sync_all` and a rename;
+    - an autosave writes a copy of the session on a thread of its own, so a slow disk never holds
+      the window. There is one at a time, and the next takes the mixer as it is once that one has
+      ended. Saves the caller relies on (quit, after a panic) wait for it, then write themselves;
+      quitting waits first of all, so that nothing else it does can end the program meanwhile.
+      So `session.tmp` has one writer and an older session never replaces a newer one. When the
+      thread cannot start or panics, the UI thread saves;
+    - on Linux a thread of its own reads plugin states for an autosave, so a slow or hung plugin
+      never holds the window. When a plugin reported an edit or its window was closed, it asks
+      those plugins first and then all others, since not every plugin reports its edits. Without
+      any report it asks with a save, or while a plugin window is open, after 5 minutes. A save
+      waits at most 1 s for the plugins that reported an edit, and not for the others; what comes
+      later is saved next.
+      A state goes to the device it was read from, if that is still there. Where the UI thread
+      read the same device meanwhile, that state stays and the plugins are read again. On macOS
+      plugin calls run on the main thread, so all states are read there, as before. Quit, presets
+      and copies read them while the caller waits: all of them, or those of what is copied;
     - the session is saved at quit even while plugins are loading (unloaded devices keep the
       state from the file); built-in device states are copied on every save;
     - `App::shutdown` installs an empty engine and drops every live device, so plugins get
@@ -161,9 +185,16 @@ Shared state between threads:
       the defaults;
     - `Engine::install` keeps ramps, held notes and loudness history of strips whose id and
       kind did not change (the original restarts them);
-    - VST3 and CLAP share a probe child (`bubbleton --scan-modules`). It is replaced after
-      40 modules, a crash or a 60-second timeout per module. Only successful results are
-      cached. The one-shot `--probe-vst3` command remains available for diagnostics;
+    - VST3 and CLAP modules are probed in children (`bubbleton --scan-modules`), on Linux up to
+      four at once but no more than half the processors, on macOS one. Two modules of one vendor
+      folder, or the CLAP and VST3 of one plugin, are never probed at the same time, and yabridge's
+      Windows plugins take turns, since they share a Wine prefix. A child is replaced after 40
+      modules, a crash or a 60-second timeout per module. A module still at work by then gets back
+      the time others may have taken from it; one that does nothing is given up. What failed next
+      to others, except by timeout, is probed once more alone. Children start by `posix_spawn`,
+      never `fork`, which would stall the audio. Results are merged in folder order, and only
+      successful ones are cached. A scan started during another waits for it. The one-shot
+      `--probe-vst3` command remains available for diagnostics;
     - queued VST3 edits are flushed before a state is read when no audio runs;
     - IR files: 20 s read limit, rates outside 1 kHz to 1 MHz refused, non-finite samples
       read as 0; non-finite samples never reach an output; a gain chunk counts only with a gain
@@ -171,13 +202,25 @@ Shared state between threads:
     - IR Capture gives up when its source disappears or the engine rate or block size changes;
     - audio restarts by itself when the server's sample rate changes, when the server comes back
       or gets its first output device;
+    - on Linux a lost server is waited for on a helper thread (`audio::Wait`), so a server that
+      hangs cannot stop the UI by itself. The thread looks for PipeWire's socket every 25 ms,
+      after 5 s every 100 ms, and opens a client once a second even without one: JACK2 has no
+      such socket, and PipeWire's configuration can name another. Audio starts as soon as the
+      main devices that ran before are back, and otherwise with any output at the next full
+      second. A main device that comes after that is used from the next start of audio on.
+      Starts after a wait are a second apart;
     - on Linux another program may change the buffer size while audio runs, without a restart.
-      Devices and the engine stay prepared for the size audio started with (`Backend::max_block`).
+      Devices and the engine stay prepared for the size they had (`Backend::max_block`).
       The engine cuts longer callbacks into pieces of it, and `Info::block` follows the size that
       runs. The session keeps the chosen size, and our own request takes effect again when the
-      other program lets go;
+      other program lets go. A size chosen in Settings also keeps the connection
+      (`App::apply_audio`), but devices and the engine are prepared for it as after a restart.
+      Audio restarts when the server does not run that size within 100 ms, or ran another size
+      than the chosen one before;
       a missing named output falls back to the first playback device; rate and block size
       are requested through the JACK client, never through the environment;
+    - PipeWire hides the ports of a JACK client that does not run, as while our restart changes the
+      rate. A start looks for up to 20 ms for the ports of a main device whose client exists;
     - without a tray host, hiding minimises; plugin editor windows are unmapped while the
       main window is hidden; a panic in the UI thread still saves the session;
     - `BUBBLETON_INSTANCE` names a second, separate single-instance socket;
@@ -198,7 +241,9 @@ Shared state between threads:
       or once the process is dead, an effect passes its input on, delayed by its latency, and an
       instrument is silent. Every change is faded over 5 ms.
     - A plugin that ended, or held a block for 2 s, is started again once with its last known
-      state. After a second failure it stays bypassed until Reload.
+      state. If it fails again it stays bypassed until Reload, unless it ran for 10 minutes before
+      (`GOOD_RUN`): then it is started again as after a first failure. So a plugin that keeps
+      failing costs at most one start in 10 minutes. The time is only looked at when it fails.
     - A plugin whose main thread hangs keeps its sound. Calls to it wait 3 s once, then its last
       known state is used.
     - Processes start through `posix_spawn`. `fork` would make the mixer's pages copy on write,
