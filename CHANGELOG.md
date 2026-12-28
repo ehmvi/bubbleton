@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-28
+
 ### Fixed
 
 - On Linux, sound starts as soon as Bubbleton opens. Each track comes in when its own plugins are
