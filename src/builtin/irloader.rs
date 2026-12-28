@@ -11,6 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MIX: usize = 0;
 const GAIN: usize = 1;
 const NORMALIZE: usize = 2;
+/// Where the IR file's path begins in a state: after the three parameters.
+const PATH_AT: usize = 4 * (NORMALIZE + 1);
+
+/// `state` with the path of its IR file changed by `f`, or `None` when `f` leaves it as it is.
+/// A state without a path, or with one that is not UTF-8, stays as it is.
+pub fn map_state_path(state: &[u8], f: impl FnOnce(&str) -> Option<String>) -> Option<Vec<u8>> {
+    let path = std::str::from_utf8(state.get(PATH_AT..)?).ok()?;
+    let mut changed = state[..PATH_AT].to_vec();
+    changed.extend_from_slice(f(path)?.as_bytes());
+    Some(changed)
+}
 
 /// A decoded IR as read from the file, kept to rebuild the convolver on prepare.
 struct Decoded {
@@ -337,6 +348,30 @@ mod tests {
         assert_eq!(d.ir_path(), "");
         let names: Vec<_> = d.params().iter().map(|p| (p.name, p.unit)).collect();
         assert_eq!(names, vec![("Mix", "%"), ("Gain", "dB"), ("Normalize", "on")]);
+    }
+
+    #[test]
+    fn the_path_of_a_state_can_be_changed() {
+        assert_eq!(IrLoader::new().state().len(), PATH_AT);
+        let p = tmp("mapped");
+        wav::write(&p, 48000, &[&[0.5, 0.25]], wav::Format::Float32).unwrap();
+        let a = IrLoader::new();
+        a.params[MIX].set(40.0);
+        a.load_ir(Path::new("/home/u/room.wav"));
+        let moved = map_state_path(&a.state(), |old| {
+            assert_eq!(old, "/home/u/room.wav");
+            Some(p.to_string_lossy().into_owned())
+        })
+        .unwrap();
+        let b = IrLoader::new();
+        b.set_state(&moved);
+        assert_eq!(
+            (b.ir_path(), b.params[MIX].get()),
+            (p.to_string_lossy().into_owned(), 40.0)
+        );
+        assert!(map_state_path(&a.state(), |_| None).is_none());
+        assert!(map_state_path(&[0; 4], |_| Some("/x".into())).is_none());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

@@ -11,6 +11,12 @@ What changed in each version of Bubbleton. The format follows
 - An open window uses far less CPU and graphics power while nothing sounds.
 - The IR Loader has smaller CPU peaks with long impulse responses.
 
+### Security
+
+- Saved racks no longer show your user name. Paths in your home folder are saved as `~/…`, and
+  paths in your Nix profile name `$USER`, so a rack you share also finds the plugins and impulse
+  responses of whoever loads it.
+
 ## [0.5.5] - 2026-12-28
 
 ### Fixed
