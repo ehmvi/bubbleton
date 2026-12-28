@@ -14,13 +14,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SILENCE: f32 = 3.2e-5;
+/// How a strip that waited for its devices comes in, in seconds: they run on silence until each gives
+/// its own sound ([`Processor::settling`]), for this long at most. Then the strip fades in.
+const INTRO_LIMIT: f64 = 1.0;
+const INTRO_FADE: f64 = 0.01;
 
 fn park_limit(sr: f64, enabled: bool) -> u64 {
     if enabled { (sr * 30.0) as u64 } else { u64::MAX }
 }
 
-fn above_silence(l: &[f32], r: &[f32]) -> bool {
+pub(crate) fn above_silence(l: &[f32], r: &[f32]) -> bool {
     l.iter().chain(r).any(|x| x.abs() > SILENCE)
+}
+
+/// Every sample is exactly +0.0. Stops at the first other sample, so a live signal costs next to
+/// nothing. -0.0 does not count: adding +0.0 to it changes its bits, so it is not "nothing".
+fn all_zero(l: &[f32], r: &[f32]) -> bool {
+    [l, r].iter().all(|x| {
+        let (chunks, rest) = x.as_chunks::<16>();
+        chunks.iter().all(|c| c.iter().fold(0, |a, v| a | v.to_bits()) == 0) && rest.iter().all(|v| v.to_bits() == 0)
+    })
 }
 
 /// Lock-free meter cells of one strip, written by the engine and read by the UI. The cells
@@ -116,6 +129,11 @@ pub struct StripCfg {
     /// `Some(channel)` for a MIDI track (0 = all, 1..=16).
     pub midi: Option<u8>,
     pub slots: Vec<Slot>,
+    /// Every device the strip needs is loaded, or has failed for good. A strip that is not ready
+    /// stays silent, as if switched off: without its devices it would let the raw input through.
+    /// One that already plays goes on while a device is added to it. Set for a strip that is
+    /// off too, since a MIDI map can switch it on before the UI looks again.
+    pub ready: bool,
     pub meter: Arc<Meter>,
 }
 
@@ -148,6 +166,14 @@ impl EngineHandle {
         drop(old);
     }
 
+    /// [`EngineHandle::rebuild`] with another mixer: its strips are new ones even with an id of the
+    /// old list. Only those named in `whole` (new id, old id) play on, see [`Engine::replace`].
+    pub fn replace(&self, cfgs: Vec<StripCfg>, whole: &[(u32, u32)], sr: f64, max_block: usize) {
+        let built = Engine::build(cfgs, sr, max_block);
+        let old = self.engine.lock().replace(built, whole);
+        drop(old);
+    }
+
     /// [`EngineHandle::rebuild`] that waits at most `timeout` for the engine lock (the audio
     /// callback holds it while devices process, so a device stuck in `process` would hold it
     /// for ever). False, and nothing changed, when the lock did not come in time.
@@ -160,6 +186,53 @@ impl EngineHandle {
         drop(e);
         drop(old);
         true
+    }
+
+    /// Whether a strip, or one chain (slot, chain) of a rack on it, that was switched off is still
+    /// to fade out. It does so in the next block, through its devices: without them the raw input
+    /// would be heard there.
+    ///
+    /// `cut` ends the wait for a block that does not come: the server hangs, or the strip rests.
+    /// The strip or chain is silent at once then, also when blocks come again.
+    pub fn fades_out(&self, id: u32, chain: Option<(usize, usize)>, cut: bool) -> bool {
+        let mut engine = self.engine.lock();
+        let Some(s) = engine.b.strips.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        if cut {
+            match chain {
+                None => {
+                    s.cur = [0.0; 2];
+                    s.cur_send.fill(0.0);
+                }
+                Some((slot, chain)) => {
+                    if let Some(RtSlot::Rack { chains, .. }) = s.slots.get_mut(slot)
+                        && let Some(c) = chains.get_mut(chain)
+                    {
+                        c.prev = [0.0; 2];
+                    }
+                }
+            }
+        }
+        // One that is still on here may play its first block before it hears that it is off.
+        let sounds = s.playing || s.alive();
+        let chain_sounds = |(slot, chain)| match s.slots.get::<usize>(slot) {
+            Some(RtSlot::Rack { enabled: true, chains }) => chains
+                .get::<usize>(chain)
+                .is_some_and(|c| c.active || c.prev != [0.0; 2]),
+            _ => false,
+        };
+        sounds && chain.is_none_or(chain_sounds)
+    }
+
+    /// Whether the rack in `slot` of a strip that plays is on here, and whether that chain of it is.
+    pub fn chain_on(&self, id: u32, slot: usize, chain: usize) -> Option<(bool, bool)> {
+        let engine = self.engine.lock();
+        let s = engine.b.strips.iter().find(|s| s.id == id && s.playing)?;
+        match s.slots.get(slot)? {
+            RtSlot::Rack { enabled, chains } => Some((*enabled, chains.get(chain)?.active)),
+            RtSlot::Dev(_) => None,
+        }
     }
 
     /// Parameter sync. Returns false if the strip list does not match the installed one
@@ -282,6 +355,15 @@ impl History {
 struct Taps {
     pre: History,
     post: History,
+}
+
+/// Hands the sidechain history of a strip on to the one that takes its place.
+fn swap_taps(a: &mut Taps, b: &mut Taps) {
+    for (dst, src) in [(&mut a.pre, &mut b.pre), (&mut a.post, &mut b.post)] {
+        if src.l.len() == dst.l.len() {
+            std::mem::swap(dst, src);
+        }
+    }
 }
 
 struct RtDevice {
@@ -415,8 +497,12 @@ struct RtStrip {
     meter: Arc<Meter>,
     l: Vec<f32>,
     r: Vec<f32>,
-    /// True during a sub-block once non-silent audio has been written into `l`/`r`.
+    /// True during a sub-block once audio has been written into `l`/`r`. False after the chain
+    /// when that audio is exactly zero, so that nothing downstream works on it.
     has_signal: bool,
+    /// Exact zeros belong in this strip's sum but were not added yet (see
+    /// [`RtStrip::add_skipped_zeros`]). Without `has_signal`: the audio is nothing but zeros.
+    zeros: bool,
     /// Consecutive frames with quiet chain input and output, even when parking is disabled.
     silent_samples: u64,
     /// Current fader gains L/R (ramp state).
@@ -429,8 +515,36 @@ struct RtStrip {
     release: [u128; 16],
     /// Channels owed a sustain-off, one bit per channel.
     pedal_off: u16,
-    /// `active` as of the previous sub-block, to find the MIDI switch-off edge.
+    /// [`RtStrip::on`] as of the previous sub-block, to find the MIDI switch-off edge.
     was_active: bool,
+    /// [`StripCfg::ready`].
+    ready: bool,
+    /// The strip has been on since it was last switched on.
+    playing: bool,
+    /// While a strip that had to wait for its devices comes in.
+    intro: Option<Intro>,
+    /// Latency of the devices: the silence they start with.
+    intro_wait: usize,
+}
+
+/// How far a strip that comes in is, in frames.
+#[derive(Clone, Copy, Default)]
+struct Intro {
+    /// Its devices have run on silence: one that is not settled would pass the raw input to those
+    /// after it, which can hold it back and play it later (a delay, a reverb, a lookahead).
+    waited: usize,
+    /// They have run on its input, unheard for their latency.
+    fed: usize,
+    faded: usize,
+}
+
+/// Whether a device that is on does not give its own sound yet.
+fn settling(slots: &[RtSlot]) -> bool {
+    let settling = |d: &RtDevice| d.slot.dev.as_ref().is_some_and(|d| d.is_on() && d.imp.settling());
+    slots.iter().any(|slot| match slot {
+        RtSlot::Dev(d) => settling(d),
+        RtSlot::Rack { enabled, chains } => *enabled && chains.iter().any(|c| c.active && c.devs.iter().any(settling)),
+    })
 }
 
 /// Linear gain of a level of `db`, capped at the control's top `max`. Levels reach the
@@ -459,7 +573,7 @@ fn stereo_gain(vol: f32, pan: f32) -> [f32; 2] {
 impl RtStrip {
     fn new(c: StripCfg, sr: f64, max_block: usize, own: usize, ids: &[u32]) -> RtStrip {
         let device = |dev, sidechain| RtSlot::Dev(RtDevice::new(RackSlot { dev, sidechain }, own, ids));
-        let slots = c
+        let slots: Vec<RtSlot> = c
             .slots
             .into_iter()
             .map(|s| match s {
@@ -486,6 +600,8 @@ impl RtStrip {
             .collect();
         let fader_lin = stereo_gain(c.vol, c.pan);
         let send_lin = c.sends.iter().map(|&db| send_gain(db)).collect();
+        // Its devices may also be there before the engine runs a block of it, or before there is audio.
+        let comes_in = !c.ready || settling(&slots);
         RtStrip {
             id: c.id,
             kind: c.kind,
@@ -512,13 +628,18 @@ impl RtStrip {
             l: vec![0.0; max_block],
             r: vec![0.0; max_block],
             has_signal: false,
+            zeros: false,
             silent_samples: 0,
             cur: [0.0; 2],
             lufs: crate::dsp::lufs::Lufs::new(sr),
             held: [0; 16],
             release: [0; 16],
             pedal_off: 0,
-            was_active: c.active,
+            was_active: c.active && c.ready,
+            ready: c.ready,
+            playing: false,
+            intro: comes_in.then(Intro::default),
+            intro_wait: 0,
         }
     }
 
@@ -551,32 +672,59 @@ impl RtStrip {
         pre
     }
 
+    /// Adds the zeros that silent strips left out of this sum, once for all of them. That still
+    /// turns -0.0 into +0.0 and flushes denormals, and devices must get the bits of the full
+    /// sum. Its place in the sum matters for the same reason: call it before adding a signal.
+    fn add_skipped_zeros(&mut self, m: usize) {
+        if !self.zeros {
+            return;
+        }
+        let both = self.l[..m].iter_mut().chain(&mut self.r[..m]);
+        if self.has_signal {
+            both.for_each(|v| *v += 0.0);
+        } else {
+            both.for_each(|v| *v = 0.0);
+        }
+        self.has_signal = true;
+        self.zeros = false;
+    }
+
     /// The pre-device tap is only read locally. A post-device tap remains
     /// readable by later strips and by earlier strips in the next sub-block.
     fn process_devices(&mut self, idx: usize, taps: &mut [Taps], m: usize, alive: bool, midi: bool, limit: u64) {
-        let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
+        if self.intro.is_some_and(|i| i.fed == 0 && i.faded == 0) {
+            self.has_signal = false;
+        }
         if alive && self.has_signal {
+            self.add_skipped_zeros(m);
+            let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
             // Before the pre-device tap, so that sidechain keys are finite too.
             remove_nonfinite(l);
             remove_nonfinite(r);
+            self.zeros = all_zero(l, r);
+            self.has_signal = !self.zeros;
         }
+        let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
         let mut active = midi || (self.has_signal && above_silence(l, r)) || chain_busy(&mut self.slots);
         // Verify the output through the block that completes the quiet interval. A late
         // echo in that block starts a fresh interval. Any new activity wakes us immediately.
         let can_park = limit != u64::MAX;
         let run = alive && (!can_park || active || self.silent_samples < limit);
+        // While it comes in, sidechains hear nothing of it either.
+        let heard = run && self.intro.is_none_or(|i| i.faded > 0);
         // Keep both delay histories advancing even when passing quiet input through dry.
-        taps[idx].pre.append(l, r, run && self.has_signal);
+        taps[idx].pre.append(l, r, heard && self.has_signal);
         if run && has_active_slots(&self.slots) {
             if !self.has_signal {
                 l.fill(0.0);
                 r.fill(0.0);
             }
             run_slots(&mut self.slots, l, r, taps);
-            self.has_signal = true;
-            active = active || above_silence(l, r);
+            self.zeros = all_zero(l, r);
+            self.has_signal = !self.zeros;
+            active = active || (self.has_signal && above_silence(l, r));
         }
-        taps[idx].post.append(l, r, run && self.has_signal);
+        taps[idx].post.append(l, r, heard && self.has_signal);
         self.silent_samples = if active || !alive {
             0
         } else if run {
@@ -601,7 +749,7 @@ impl RtStrip {
         }
         if same_rate {
             // Only a chain that actually ran owns the evidence of quiet output.
-            if self.active == o.active && self.same_chain(o) {
+            if self.active == o.active && self.same_devices(o, true) {
                 self.silent_samples = o.silent_samples;
             }
             self.lufs.clone_from(&o.lufs);
@@ -613,6 +761,13 @@ impl RtStrip {
         self.release = o.release;
         self.pedal_off = o.pedal_off;
         self.was_active = o.was_active;
+        self.playing = o.playing && self.wanted();
+        // A strip that was off and without its devices may have got them just now.
+        self.intro = if o.ready || self.playing {
+            o.intro
+        } else {
+            o.intro.or(self.intro)
+        };
         // A rebuild can change the MIDI channel too.
         let midi = self.midi;
         self.midi = o.midi;
@@ -620,8 +775,9 @@ impl RtStrip {
         // Slot indices shift when devices are added or moved, so a rack's ramp state goes to
         // the rack that shares a device with it, and a chain's to the chain of that rack
         // that shares one. A rack or chain without such a match is new (or holds no device)
-        // and starts at its own target rather than ramping from another one's gains.
-        for slot in self.slots.iter_mut() {
+        // and starts at its own target rather than ramping from another one's gains. Except one
+        // that was silent for want of its devices, and has just got them.
+        for (at, slot) in self.slots.iter_mut().enumerate() {
             let RtSlot::Rack { chains, .. } = slot else { continue };
             let old = o.slots.iter().find_map(|b| match b {
                 RtSlot::Rack { chains: y, .. } if chains.iter().any(|c| y.iter().any(|p| c.shares_device(p))) => {
@@ -629,16 +785,57 @@ impl RtStrip {
                 }
                 _ => None,
             });
-            for c in chains.iter_mut() {
+            let before = match o.slots.get(at) {
+                Some(RtSlot::Rack { chains: y, .. }) if y.len() == chains.len() => y.as_slice(),
+                _ => &[],
+            };
+            for (i, c) in chains.iter_mut().enumerate() {
+                let empty = before.get(i).filter(|p| !p.active && p.devs.is_empty());
                 c.prev = match old.and_then(|y| y.iter().find(|p| c.shares_device(p))) {
                     Some(p) => p.prev,
-                    None => c.target(),
+                    None => empty.map_or(c.target(), |p| p.prev),
                 };
             }
         }
     }
 
-    fn same_chain(&self, old: &Self) -> bool {
+    /// Goes on as strip `o` of a mixer that this one's replaces: the same devices at the same
+    /// input, so its sound has no gap. Fader, sends and rack chains start from where they were
+    /// and ramp to their new level, as when they are moved in a running mixer, also where a solo
+    /// now mutes it or no longer does. A way that is new starts from 0: another output, or a
+    /// Return that is not in `whole` (new id, old id). That one starts from silence itself, even
+    /// with the id of an old one, and nothing of this strip was heard through it before.
+    /// Returns false for a strip that did not play yet, and starts like a new one.
+    fn go_on(&mut self, o: &RtStrip, whole: &[(u32, u32)], rets: &[u32], old_rets: &[u32]) -> bool {
+        if !o.playing || o.intro.is_some() || !self.on() || !self.same_devices(o, false) {
+            return false;
+        }
+        self.playing = true;
+        if self.same_devices(o, true) {
+            self.silent_samples = o.silent_samples;
+        }
+        // Into a Group or Main that starts anew the fader goes on too: that one is silent at
+        // first, and the sends after the fader may lead to a Return that plays.
+        let way = |s: &RtStrip| (s.out, s.out_ports, s.parent_id);
+        if way(self) == way(o) {
+            self.cur = o.cur;
+        }
+        for (c, id) in self.cur_send.iter_mut().zip(rets) {
+            let old = old_rets.iter().position(|x| whole.contains(&(*id, *x)));
+            *c = old.and_then(|k| o.cur_send.get(k)).copied().unwrap_or(0.0);
+        }
+        for (slot, old) in self.slots.iter_mut().zip(&o.slots) {
+            if let (RtSlot::Rack { chains, .. }, RtSlot::Rack { chains: old, .. }) = (slot, old) {
+                for (c, old) in chains.iter_mut().zip(old) {
+                    c.prev = old.prev;
+                }
+            }
+        }
+        true
+    }
+
+    /// The same devices at the same places, with the same rack `levels` if asked.
+    fn same_devices(&self, old: &Self, levels: bool) -> bool {
         let same = |a: &RtDevice, b: &RtDevice| a.enabled == b.enabled && a.same(b.slot.dev.as_ref(), b.slot.sidechain);
         self.slots.len() == old.slots.len()
             && self.slots.iter().zip(&old.slots).all(|(a, b)| match (a, b) {
@@ -648,7 +845,7 @@ impl RtStrip {
                         && a.len() == b.len()
                         && a.iter().zip(b).all(|(x, y)| {
                             x.active == y.active
-                                && x.gain_lin == y.gain_lin
+                                && (!levels || x.gain_lin == y.gain_lin)
                                 && x.devs.len() == y.devs.len()
                                 && x.devs.iter().zip(&y.devs).all(|(a, b)| same(a, b))
                         })
@@ -657,10 +854,55 @@ impl RtStrip {
             })
     }
 
+    /// Switched on. The Master ignores `active` and always plays.
+    fn wanted(&self) -> bool {
+        self.active || self.kind == Kind::Master
+    }
+
+    /// Switched on, and not waiting for its devices ([`StripCfg::ready`]).
+    fn on(&self) -> bool {
+        self.wanted() && (self.ready || self.playing)
+    }
+
+    /// Start of a sub-block of `m` frames. The gain of the strip at its end: 0 while it is off or
+    /// waits for its devices, then a rise to 1 that starts once they give sound.
+    fn come_in(&mut self, m: usize, sr: f64) -> f32 {
+        self.playing = self.on();
+        if !self.playing {
+            if self.wanted() {
+                self.intro = Some(Intro::default());
+            }
+            return 0.0;
+        }
+        let Some(mut i) = self.intro else {
+            return 1.0;
+        };
+        if i.faded == 0 {
+            // They have to run once to tell.
+            let waits = i.waited == 0 || settling(&self.slots);
+            if waits && i.waited < (sr * INTRO_LIMIT) as usize {
+                self.intro = Some(Intro {
+                    waited: i.waited + m,
+                    ..Intro::default()
+                });
+                return 0.0;
+            }
+            if i.fed < self.intro_wait {
+                i.fed += m;
+                self.intro = Some(i);
+                return 0.0;
+            }
+        }
+        i.faded += m;
+        let gain = i.faded as f32 / (sr * INTRO_FADE) as f32;
+        self.intro = (gain < 1.0).then_some(i);
+        gain.min(1.0)
+    }
+
     /// Exact compare with 0, as specified: a strip is processed while anything still sounds.
     #[inline]
     fn alive(&self) -> bool {
-        self.active || self.cur[0] != 0.0 || self.cur[1] != 0.0 || self.cur_send.iter().any(|&g| g != 0.0)
+        self.on() || self.cur[0] != 0.0 || self.cur[1] != 0.0 || self.cur_send.iter().any(|&g| g != 0.0)
     }
 
     /// Same id, kind, send count and slot shapes (the same device objects at the same places).
@@ -706,10 +948,12 @@ impl RtStrip {
                 *lin = send_gain(src);
             }
         }
-        if self.active != c.active {
+        if self.active != c.active || self.ready != c.ready {
             self.silent_samples = 0;
         }
         self.active = c.active;
+        self.ready = c.ready;
+        self.playing &= self.wanted();
         self.solo = c.solo;
         self.pre = c.pre;
         self.set_midi(c.midi);
@@ -760,15 +1004,43 @@ impl RtStrip {
     /// Fader + pan ramp towards `a`·gain, then peak meter and LUFS (engine.md 2.4, 2.7, 2.13).
     fn fader(&mut self, m: usize, a: f32) {
         let t = [self.fader_lin[0] * a, self.fader_lin[1] * a];
-        if !self.has_signal || (t[0] == 0.0 && t[1] == 0.0 && self.cur[0] == 0.0 && self.cur[1] == 0.0) {
+        let closed = t[0] == 0.0 && t[1] == 0.0 && self.cur[0] == 0.0 && self.cur[1] == 0.0;
+        if closed || !(self.has_signal || self.zeros) {
             self.cur = t;
             self.has_signal = false;
+            self.zeros = false;
             if let Some(v) = self.lufs.process_silence(m) {
                 self.meter.lufs.set(v);
             }
             return;
         }
         let (l, r) = (&mut self.l[..m], &mut self.r[..m]);
+        if !self.has_signal {
+            // A pan hard to one side rounds the other gain just below 0. That makes -0.0, which
+            // is not "nothing" (see `all_zero`), so it takes the normal way out.
+            let negative = self.cur.iter().chain(&t).any(|g| g.is_sign_negative());
+            let decayed = self.lufs.decayed();
+            if negative || !decayed {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            if negative {
+                ramp_and_peak(l, self.cur[0], t[0]);
+                ramp_and_peak(r, self.cur[1], t[1]);
+                self.has_signal = true;
+                self.zeros = false;
+            }
+            self.cur = t;
+            let lufs = if decayed {
+                self.lufs.process_decayed(m)
+            } else {
+                self.lufs.process(l, r)
+            };
+            if let Some(v) = lufs {
+                self.meter.lufs.set(v);
+            }
+            return;
+        }
         let pl = ramp_and_peak(l, self.cur[0], t[0]);
         let pr = ramp_and_peak(r, self.cur[1], t[1]);
         self.cur = t;
@@ -796,9 +1068,14 @@ impl RtStrip {
             let target = lin * a;
             let c0 = *cur;
             *cur = target;
-            if !has_sig || (target == 0.0 && c0 == 0.0) {
+            if target == 0.0 && c0 == 0.0 {
                 continue;
             }
+            if !has_sig {
+                ret.zeros |= self.zeros;
+                continue;
+            }
+            ret.add_skipped_zeros(m);
             let (sl, sr) = (&self.l[..m], &self.r[..m]);
             let (dl, dr) = (&mut ret.l[..m], &mut ret.r[..m]);
             if c0 == target {
@@ -834,8 +1111,10 @@ impl RtStrip {
     #[inline]
     fn add_into(&self, dst: &mut RtStrip, m: usize) {
         if !self.has_signal {
+            dst.zeros |= self.zeros;
             return;
         }
+        dst.add_skipped_zeros(m);
         let (sl, sr) = (&self.l[..m], &self.r[..m]);
         let (dl, dr) = (&mut dst.l[..m], &mut dst.r[..m]);
         if !dst.has_signal {
@@ -882,7 +1161,7 @@ impl RtStrip {
     /// Returns true for any delivery, including releases owed to an inactive track.
     fn midi_input(&mut self, events: &[[u8; 3]]) -> bool {
         let pass = channel_mask(self.midi);
-        if self.was_active && !self.active {
+        if self.was_active && !self.on() {
             // Linux choice (ARCHITECTURE.md 2.4): the release list is sent once on the edge,
             // whatever the fader state.
             self.owe_release(u16::MAX);
@@ -906,7 +1185,7 @@ impl RtStrip {
                 *bits &= !(1u128 << note);
             }
         }
-        if self.active {
+        if self.on() {
             for e in events {
                 if n == MAX_EVENTS {
                     break;
@@ -1393,6 +1672,9 @@ impl Built {
     /// readers need storage. Disabled descriptors still affect ordering.
     fn route_sidechains(&mut self) {
         let totals: Vec<_> = self.strips.iter_mut().map(|s| s.walk_devices(|_, _| {})).collect();
+        for (s, latency) in self.strips.iter_mut().zip(&totals) {
+            s.intro_wait = *latency.min(&(self.sr as usize));
+        }
         let mut dependencies = vec![Vec::new(); self.strips.len()];
         let cap = (2.0 * self.sr) as usize;
         for (i, strip) in self.strips.iter_mut().enumerate() {
@@ -1532,13 +1814,7 @@ impl Engine {
                 Some(j) => {
                     s.carry_state(&old.strips[j], same_rate, &self.b.ret_ids, &old.ret_ids);
                     if same_rate {
-                        let a = &mut self.b.taps[i];
-                        let b = &mut old.taps[j];
-                        for (dst, src) in [(&mut a.pre, &mut b.pre), (&mut a.post, &mut b.post)] {
-                            if src.l.len() == dst.l.len() {
-                                std::mem::swap(dst, src);
-                            }
-                        }
+                        swap_taps(&mut self.b.taps[i], &mut old.taps[j]);
                     }
                 }
                 None => {
@@ -1557,6 +1833,26 @@ impl Engine {
             }
         }
         self.recompute_solo();
+        old
+    }
+
+    /// [`Engine::install`] of another mixer, which takes over nothing from strips with the same id.
+    /// Those in `whole` (new id, old id) hold the devices of the old strip and play on, and their
+    /// gains ramp from the old ones ([`RtStrip::go_on`]); their loudness is measured anew.
+    pub fn replace(&mut self, built: Built, whole: &[(u32, u32)]) -> Built {
+        self.routing_dirty = false;
+        let mut old = std::mem::replace(&mut self.b, built);
+        self.recompute_solo();
+        for (i, s) in self.b.strips.iter_mut().enumerate() {
+            s.meter.lufs.set(f32::NEG_INFINITY);
+            let before = whole.iter().find(|(new, _)| *new == s.id);
+            let Some(j) = before.and_then(|(_, id)| old.strips.iter().position(|o| o.id == *id)) else {
+                continue;
+            };
+            if old.sr == self.b.sr && s.go_on(&old.strips[j], whole, &self.b.ret_ids, &old.ret_ids) {
+                swap_taps(&mut self.b.taps[i], &mut old.taps[j]);
+            }
+        }
         old
     }
 
@@ -1625,6 +1921,7 @@ impl Engine {
         limit: u64,
     ) {
         let any_solo = self.any_solo;
+        let sr = self.b.sr;
         let Some(fr) = self.b.first_ret else { return };
         let strips = &mut self.b.strips;
         if fr >= strips.len() {
@@ -1635,6 +1932,7 @@ impl Engine {
             if i >= fr || s.kind == Kind::Group {
                 s.has_signal = false;
             }
+            s.zeros = false;
         }
         let (tracks, rs) = strips.split_at_mut(fr);
         let Some((master, rets)) = rs.split_last_mut() else {
@@ -1645,6 +1943,7 @@ impl Engine {
         for &i in &self.b.order {
             let (before, rest) = tracks.split_at_mut(i);
             let s = &mut rest[0];
+            let gain = s.come_in(m, sr);
             let mut alive = s.alive();
             let mut midi = false;
             if s.kind == Kind::Track {
@@ -1659,17 +1958,13 @@ impl Engine {
                     None => false,
                 };
             }
-            s.was_active = s.active;
+            s.was_active = s.playing;
             s.process_devices(i, taps, m, alive, midi, limit);
-            let a = if s.active && (!any_solo || s.solo_audible) {
-                1.0
-            } else {
-                0.0
-            };
+            let a = if !any_solo || s.solo_audible { gain } else { 0.0 };
             s.sends(rets, m, a, true);
             s.fader(m, a);
             s.sends(rets, m, a, false);
-            if s.has_signal {
+            if s.has_signal || s.zeros {
                 match s.out {
                     Out::Ext(_) => s.write_ext(outs, off, m),
                     Out::SendsOnly => {}
@@ -1682,11 +1977,12 @@ impl Engine {
         }
 
         for (j, s) in rets.iter_mut().enumerate() {
+            let gain = s.come_in(m, sr);
             s.process_devices(fr + j, taps, m, s.alive(), false, limit);
-            s.was_active = s.active;
+            s.was_active = s.playing;
             // Returns ignore solo.
-            s.fader(m, if s.active { 1.0 } else { 0.0 });
-            if s.has_signal {
+            s.fader(m, gain);
+            if s.has_signal || s.zeros {
                 match s.out {
                     Out::Ext(_) => s.write_ext(outs, off, m),
                     Out::Master | Out::SendsOnly => s.add_into(master, m),
@@ -1694,10 +1990,9 @@ impl Engine {
             }
         }
 
-        // The Master ignores `active` and always plays, so its devices always run: `alive()`
-        // would skip them while its ramp state is still 0, letting the dry mix through.
-        master.process_devices(fr + rets.len(), taps, m, true, false, limit);
-        master.fader(m, 1.0);
+        let gain = master.come_in(m, sr);
+        master.process_devices(fr + rets.len(), taps, m, master.alive(), false, limit);
+        master.fader(m, gain);
         master.write_ext(outs, off, m);
     }
 
@@ -1776,6 +2071,7 @@ impl Engine {
                 // The Master always plays and has no activator: it stays on.
                 if d2 > 0 && s.kind != Kind::Master {
                     s.active = !s.active;
+                    s.playing &= s.active;
                     s.silent_samples = 0;
                 }
             }
@@ -1854,6 +2150,23 @@ mod tests {
         }
     }
 
+    /// Passes sound on, as a plugin whose first blocks are not back while it is true.
+    struct Settling(Arc<AtomicBool>);
+    impl Processor for Settling {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, _: &mut [f32], _: &mut [f32]) {}
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn settling(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
     fn dev(p: impl Processor + 'static) -> DeviceRef {
         Arc::new(Device {
             path: String::new(),
@@ -1901,6 +2214,7 @@ mod tests {
             pre: false,
             midi: None,
             slots: Vec::new(),
+            ready: true,
             meter: Arc::new(Meter::default()),
         }
     }
@@ -3338,6 +3652,94 @@ mod tests {
     }
 
     #[test]
+    fn exact_zeros_are_not_mixed_whatever_their_source() {
+        let (g, silent) = (gain(1.0), gain(0.0));
+        let mut zero_input = track(2);
+        zero_input.parent = 1;
+        let mut device = track(3);
+        device.parent = 1;
+        device.slots = vec![Slot::Dev(g.clone())];
+        let mut muted_by_device = track(4);
+        muted_by_device.input = Input::Mono(2);
+        muted_by_device.slots = vec![Slot::Dev(silent)];
+        let mut strips = vec![cfg(1, Kind::Group), zero_input, device, muted_by_device];
+        strips.push(cfg(5, Kind::Return));
+        strips.push(master(6));
+        for s in &mut strips[..4] {
+            s.sends = vec![0.0];
+        }
+        let mut e = engine(copies(&strips), 64);
+        let mixed = |e: &Engine| e.b.strips.iter().map(|s| s.has_signal).collect::<Vec<_>>();
+        assert_eq!(run(&mut e, &[0.0, 0.0, 0.5], 2, 64, &[]), [[0.0; 64]; 2]);
+        assert_eq!(mixed(&e), [false; 6]);
+        assert_eq!(calls(&g), 1, "its devices still run");
+        // Parked, the devices rest too.
+        run(&mut e, &[0.0, 0.0, 0.5], 2, 1_440_000, &[]);
+        let before = calls(&g);
+        run(&mut e, &[0.0, 0.0, 0.5], 2, 64, &[]);
+        assert!(parked(&e, 2) && calls(&g) == before);
+        assert_eq!(mixed(&e), [false; 6]);
+        // A fader moved in the silence has arrived when the sound starts, mid-block.
+        strips[1].vol = DB_OFF;
+        strips[4].vol = DB_OFF;
+        assert!(e.sync(&strips));
+        run(&mut e, &[0.0, 0.0, 0.5], 2, 64, &[]);
+        let mut sound = vec![0.0; 64];
+        sound[63] = 0.25;
+        let out = run_bufs(&mut e, &[sound.clone(), sound.clone(), vec![0.5; 64]], 2, 64, &[]);
+        assert_eq!(out, [sound.clone(), sound]);
+        assert_eq!(mixed(&e), [true, false, true, false, false, true]);
+        assert!(!parked(&e, 2));
+    }
+
+    /// Keeps the bits of the first sample of its input.
+    struct Bits([std::sync::atomic::AtomicU32; 2]);
+    impl Processor for Bits {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, l: &mut [f32], r: &mut [f32]) {
+            self.0[0].store(l[0].to_bits(), Ordering::Relaxed);
+            self.0[1].store(r[0].to_bits(), Ordering::Relaxed);
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Leaving zeros out of a sum must not change even the sign of a zero that a device gets.
+    #[test]
+    fn devices_get_the_bits_of_a_full_sum() {
+        const NEG: u32 = 0x8000_0000;
+        // Inputs of two tracks in a group, pan of the second, what the group's device gets.
+        for (first, second, pan, expected) in [
+            (-0.0, None, 0.0, [NEG; 2]),
+            (-0.0, Some(-0.0), 0.0, [NEG; 2]),
+            (-0.0, Some(0.0), 0.0, [0; 2]),
+            (0.0, Some(-0.0), 0.0, [0; 2]),
+            // Hard right, the left gain is just below 0.
+            (-0.0, Some(0.0), 1.0, [NEG, 0]),
+            (0.0, Some(0.0), 1.0, [0; 2]),
+        ] {
+            let d = dev(Bits(Default::default()));
+            let mut group = cfg(1, Kind::Group);
+            group.slots = vec![Slot::Dev(d.clone())];
+            let (mut a, mut b) = (track(2), track(3));
+            a.input = Input::Mono(0);
+            b.input = if second.is_some() { Input::Mono(1) } else { Input::None };
+            b.pan = pan;
+            (a.parent, b.parent) = (1, 1);
+            let mut e = engine(vec![group, a, b, master(4)], 32);
+            steady(&mut e, &[first, second.unwrap_or(0.0)], 2);
+            let bits = &d.imp.as_any().downcast_ref::<Bits>().unwrap().0;
+            let got = [0, 1].map(|c| bits[c].load(Ordering::Relaxed));
+            assert_eq!(got, expected, "{first:?} + {second:?} at pan {pan}");
+        }
+    }
+
+    #[test]
     fn learning_in_a_parked_rack_wakes_the_strip() {
         use crate::builtin::gate::AdaptiveGate;
         let d = dev(AdaptiveGate::new());
@@ -3584,6 +3986,447 @@ mod tests {
         let o = run(&mut e, &[0.5, 0.5], 4, 4, &[]);
         assert_eq!(o[2], vec![0.0; 4], "return B receives a send that is off");
         assert_eq!(o[0], vec![0.5; 4], "return A's send restarted its ramp");
+    }
+
+    /// A strip that waits for its devices gives nothing to anyone: not to the Main, a send
+    /// before or after its fader, or a sidechain. Then it comes in without a jump, once each of
+    /// its devices gives its own sound.
+    #[test]
+    fn a_strip_that_is_not_ready_is_silent_everywhere_and_then_fades_in() {
+        const N: usize = 64;
+        let late = gain(1.0);
+        let settling = Arc::new(AtomicBool::new(true));
+        let plugin = dev(Settling(settling.clone()));
+        let build = |ready: bool| {
+            let mut t = track(1);
+            t.ready = ready;
+            t.sends = vec![0.0, 0.0];
+            t.slots = vec![Slot::Empty, Slot::Dev(late.clone()), Slot::Dev(plugin.clone())];
+            let mut key = track(2);
+            key.input = Input::None;
+            key.slots = vec![listen(1)];
+            key.out = Out::Ext(Input::Stereo(3));
+            let mut rets = [cfg(3, Kind::Return), cfg(4, Kind::Return)];
+            for (k, r) in rets.iter_mut().enumerate() {
+                r.out = Out::Ext(Input::Stereo(1 + k as u16));
+                r.pre = k == 0;
+            }
+            let [a, b] = rets;
+            let mut cfgs = vec![t, key, a, b, master(5)];
+            for c in &mut cfgs {
+                c.out_ports = Ports { off: 0, n: 8 };
+            }
+            cfgs
+        };
+        let mut e = engine(build(false), N);
+        for _ in 0..50 {
+            let o = run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            assert!(o.iter().flatten().all(|&v| v == 0.0));
+        }
+        assert_eq!(calls(&late), 0);
+        // Ready through a rebuild, as when its devices arrive.
+        e.install(Engine::build(build(true), SR, N));
+        for _ in 0..50 {
+            let o = run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            assert!(o.iter().flatten().all(|&v| v == 0.0));
+        }
+        assert_ne!(calls(&late), 0);
+        settling.store(false, Ordering::Relaxed);
+        let mut heard = vec![Vec::new(); 8];
+        for _ in 0..50 {
+            for (all, o) in heard.iter_mut().zip(run(&mut e, &[0.5, 0.5], 8, N, &[])) {
+                all.extend(o);
+            }
+        }
+        for out in [0, 2, 4] {
+            let x = &heard[out];
+            assert_eq!(x.last(), Some(&0.5), "output {out}");
+            // The fade takes 10 ms. After the fader it is both in the send and in what is sent,
+            // so it is steeper there.
+            assert!(
+                x.windows(2).all(|w| (0.0..0.0022).contains(&(w[1] - w[0]))),
+                "a jump on output {out}"
+            );
+        }
+        // A plugin that never gets a block back in time does not keep the strip silent for ever.
+        settling.store(true, Ordering::Relaxed);
+        for ready in [false, true] {
+            e.install(Engine::build(Vec::new(), SR, N));
+            e.install(Engine::build(build(false), SR, N));
+            run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            e.install(Engine::build(build(ready), SR, N));
+            for _ in 0..(1.1 * SR) as usize / N {
+                run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            }
+            assert_eq!(run(&mut e, &[0.5, 0.5], 8, N, &[])[0][0], if ready { 0.5 } else { 0.0 });
+        }
+        // Switched off and on again it is back within a block, as ever.
+        for active in [false, true] {
+            let mut c = build(true);
+            c[0].active = active;
+            e.install(Engine::build(c, SR, N));
+            let o = run(&mut e, &[0.5, 0.5], 8, N, &[]);
+            assert_eq!(
+                run(&mut e, &[0.5, 0.5], 8, N, &[])[0][N - 1],
+                if active { 0.5 } else { 0.0 }
+            );
+            assert!(o[0][N / 2] > 0.2 && o[0][N / 2] < 0.3);
+        }
+    }
+
+    /// A strip comes in over exact zeros too, which are not mixed: the first sound after them is
+    /// whole. Until then it leaves no trace in a sum, not even the zeros of a silent strip.
+    #[test]
+    fn a_silent_strip_waits_and_comes_in_unheard() {
+        const NEG: u32 = 0x8000_0000;
+        let d = dev(Bits(Default::default()));
+        let bits = || {
+            let bits = &d.imp.as_any().downcast_ref::<Bits>().unwrap().0;
+            [0, 1].map(|c| bits[c].load(Ordering::Relaxed))
+        };
+        let mut group = cfg(1, Kind::Group);
+        group.slots = vec![Slot::Dev(d.clone())];
+        let (mut a, mut b) = (track(2), track(3));
+        (a.input, b.input) = (Input::Mono(0), Input::Mono(1));
+        (a.parent, b.parent) = (1, 1);
+        b.ready = false;
+        let mut cfgs = vec![group, a, b, master(4)];
+        let mut e = engine(copies(&cfgs), 64);
+        for input in [0.0, 0.5] {
+            steady(&mut e, &[-0.0, input], 2);
+            assert_eq!(bits(), [NEG; 2], "a waiting strip with input {input}");
+        }
+        cfgs[2].ready = true;
+        assert!(e.sync(&cfgs));
+        // 20 ms unheard, two blocks and the fade of 10 ms.
+        for _ in 0..30 {
+            steady(&mut e, &[-0.0, 0.0], 2);
+        }
+        assert_eq!(bits(), [0; 2], "its zeros count now");
+        assert!(!e.b.strips[2].has_signal);
+        assert_eq!(run(&mut e, &[-0.0, 0.5], 2, 64, &[])[0], [0.5; 64]);
+    }
+
+    /// Not even where nothing had to wait for the load: the engine was empty, as after a restart
+    /// of the audio, or the plugins came before the strip that was switched on ran a block.
+    #[test]
+    fn a_strip_never_comes_in_before_its_plugins_answer() {
+        let settling = Arc::new(AtomicBool::new(true));
+        let mut t = track(1);
+        t.slots = vec![Slot::Dev(dev(Settling(settling.clone())))];
+        let mut off = copy(&t);
+        (off.slots, off.active, off.ready) = (vec![Slot::Empty], false, false);
+        let mut waits = copy(&off);
+        waits.active = true;
+        for before in [vec![], vec![off], vec![waits]] {
+            settling.store(true, Ordering::Relaxed);
+            let mut e = engine(Vec::new(), 64);
+            if let [before] = &before[..] {
+                e.install(Engine::build(vec![copy(before), master(2)], SR, 64));
+                if !before.active {
+                    run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+                }
+            }
+            e.install(Engine::build(vec![copy(&t), master(2)], SR, 64));
+            for _ in 0..5 {
+                assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.0; 64]);
+            }
+            settling.store(false, Ordering::Relaxed);
+            for _ in 0..50 {
+                run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+            }
+            assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
+        }
+    }
+
+    /// Plays its input 256 frames later.
+    struct Later(parking_lot::Mutex<std::collections::VecDeque<f32>>);
+    impl Processor for Later {
+        fn prepare(&self, _: f64, _: usize) {}
+        fn process(&self, l: &mut [f32], _: &mut [f32]) {
+            let mut past = self.0.lock();
+            for x in l {
+                past.push_back(*x);
+                *x = past.pop_front().unwrap_or(0.0);
+            }
+        }
+        fn state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _: &[u8]) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// A plugin that has not answered yet passes the raw input on, and one after it may play that
+    /// later: its lookahead or tail must not hold any of it when the strip comes in.
+    #[test]
+    fn no_raw_input_is_left_in_a_plugin_after_one_that_settles() {
+        let settling = Arc::new(AtomicBool::new(true));
+        let mut t = track(1);
+        t.slots = vec![
+            Slot::Dev(dev(Settling(settling.clone()))),
+            Slot::Dev(dev(Later(parking_lot::Mutex::new(vec![0.0; 256].into())))),
+        ];
+        let mut e = engine(vec![t, master(2)], 64);
+        for _ in 0..20 {
+            assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.0; 64]);
+        }
+        settling.store(false, Ordering::Relaxed);
+        for _ in 0..50 {
+            assert_eq!(run(&mut e, &[0.0, 0.0], 2, 64, &[])[0], [0.0; 64]);
+        }
+    }
+
+    /// A strip switched off before its first block may still play that block: its devices stay.
+    #[test]
+    fn a_strip_that_did_not_play_yet_may_still_fade_out() {
+        let h = EngineHandle::new();
+        let mut cfgs = vec![track(1), master(2)];
+        h.rebuild(copies(&cfgs), SR, 64);
+        assert!(h.fades_out(1, None, false));
+        cfgs[0].active = false;
+        assert!(h.sync(&cfgs));
+        assert!(!h.fades_out(1, None, false));
+    }
+
+    /// In another mixer a strip named as whole has no gap, and a new level is reached from the old
+    /// one. A way it did not have, and a strip that only has the same id, start from silence.
+    #[test]
+    fn only_a_whole_strip_plays_on_in_another_mixer() {
+        let mixer = |id, edit: &dyn Fn(&mut StripCfg), g: &DeviceRef| {
+            let mut t = track(id);
+            t.slots = vec![Slot::Dev(g.clone())];
+            t.sends = vec![0.0];
+            t.vol = DB_OFF;
+            edit(&mut t);
+            let mut r = cfg(8, Kind::Return);
+            (r.out, r.pre) = (Out::Ext(Input::Stereo(1)), true);
+            let mut v = vec![t, r, master(9)];
+            v.iter_mut().for_each(|c| c.out_ports = Ports { off: 0, n: 4 });
+            v
+        };
+        let g = gain(1.0);
+        let first = |new: Vec<StripCfg>, whole: &[(u32, u32)]| {
+            let mut e = engine(mixer(1, &|t| t.vol = 0.0, &g), 64);
+            for _ in 0..3 {
+                run(&mut e, &[0.5, 0.5], 4, 64, &[]);
+            }
+            e.replace(Engine::build(new, SR, 64), whole);
+            let o = run(&mut e, &[0.5, 0.5], 4, 64, &[]);
+            [o[0][0], o[2][0], o[0][63]]
+        };
+        let bus = [(8, 8), (9, 9)];
+        let all = [(5, 1), (8, 8), (9, 9)];
+        assert_eq!(first(mixer(5, &|t| t.vol = 0.0, &g), &all), [0.5; 3]);
+        let [a, b, _] = first(mixer(1, &|t| t.vol = 0.0, &g), &bus);
+        assert_eq!([a, b], [0.0; 2]);
+        // Another level: from the old one.
+        let [a, b, end] = first(mixer(5, &|t| t.vol = -6.0, &g), &all);
+        assert_eq!([a, b], [0.5, 0.5]);
+        assert!(end > 0.25 && end < 0.26, "{end}");
+        let [a, b, end] = first(mixer(5, &|_| {}, &g), &all);
+        assert_eq!([a, b], [0.5, 0.5]);
+        assert!(end > 0.0 && end < 0.01, "{end}");
+        // A Return that starts anew has no old level, whatever its id.
+        let send = |new: Vec<StripCfg>, whole: &[(u32, u32)]| {
+            let mut e = engine(mixer(1, &|t| t.vol = 0.0, &g), 64);
+            run(&mut e, &[0.5, 0.5], 4, 64, &[]);
+            e.replace(Engine::build(new, SR, 64), whole);
+            e.b.strips[0].cur_send[0]
+        };
+        assert_eq!(send(mixer(5, &|t| t.sends = vec![-6.0], &g), &all), 1.0);
+        assert_eq!(send(mixer(5, &|_| {}, &g), &[(5, 1), (9, 9)]), 0.0);
+        let mut other_return = mixer(5, &|_| {}, &g);
+        other_return[1].id = 7;
+        assert_eq!(send(other_return, &all), 0.0);
+        // Another way out is another sound there.
+        let [a, b, _] = first(
+            mixer(5, &|t| (t.vol, t.out) = (0.0, Out::Ext(Input::Stereo(0))), &g),
+            &all,
+        );
+        assert_eq!([a, b], [0.0, 0.5]);
+        // Another device after all.
+        let other = gain(1.0);
+        assert_eq!(first(mixer(5, &|t| t.vol = 0.0, &other), &all)[..2], [0.0; 2]);
+    }
+
+    /// A preset that only moves a level sounds as if the level was moved: no step in the sound.
+    #[test]
+    fn a_new_level_in_another_mixer_is_a_fader_move() {
+        let g = gain(1.0);
+        let mixer = || {
+            let mut t = track(1);
+            t.slots = vec![Slot::Rack {
+                enabled: true,
+                chains: vec![Chain {
+                    active: true,
+                    vol: 0.0,
+                    pan: 0.0,
+                    devs: vec![RackSlot {
+                        dev: Some(g.clone()),
+                        sidechain: None,
+                    }],
+                }],
+            }];
+            t.sends = vec![0.0];
+            let mut silent = track(2);
+            (silent.input, silent.sends) = (Input::None, vec![DB_OFF]);
+            let mut r = cfg(8, Kind::Return);
+            r.out = Out::Ext(Input::Stereo(1));
+            let mut v = vec![t, silent, r, master(9)];
+            v.iter_mut().for_each(|c| c.out_ports = Ports { off: 0, n: 4 });
+            v
+        };
+        type Edit = fn(&mut [StripCfg]);
+        let edits: [(&str, Edit); 8] = [
+            ("fader", |c| c[0].vol = -6.0),
+            ("fader off", |c| c[0].vol = DB_OFF),
+            ("pan", |c| c[0].pan = 0.5),
+            ("send", |c| c[0].sends = vec![-6.0]),
+            ("return", |c| c[2].vol = -6.0),
+            ("main", |c| c[3].vol = -6.0),
+            ("muted by a solo", |c| c[1].solo = true),
+            ("rack chain", |c| match &mut c[0].slots[0] {
+                Slot::Rack { chains, .. } => chains[0].vol = -6.0,
+                _ => unreachable!(),
+            }),
+        ];
+        for (name, edit) in edits {
+            for back in [false, true] {
+                let (mut from, mut to) = (mixer(), mixer());
+                edit(if back { &mut from } else { &mut to });
+                let sound = |switch: bool| {
+                    let mut e = engine(copies(&from), 64);
+                    let mut all = vec![Vec::new(); 4];
+                    for k in 0..6 {
+                        if k == 3 && switch {
+                            e.replace(Engine::build(copies(&to), SR, 64), &[(1, 1), (2, 2), (8, 8), (9, 9)]);
+                        } else if k == 3 {
+                            assert!(e.sync(&to));
+                        }
+                        let out = run(&mut e, &[0.5, 0.5], 4, 64, &[]);
+                        all.iter_mut().zip(out).for_each(|(a, o)| a.extend(o));
+                    }
+                    all
+                };
+                let step = |sound: &[Vec<f32>]| {
+                    // From the last block before the change on: the strips have come in by then.
+                    let steps = sound
+                        .iter()
+                        .flat_map(|c| c[128..].windows(2).map(|w| (w[1] - w[0]).abs()));
+                    steps.fold(0.0f32, f32::max)
+                };
+                let (moved, switched) = (sound(false), sound(true));
+                assert!(step(&moved) > 0.0 && step(&moved) < 0.02, "{name}: {}", step(&moved));
+                assert!(
+                    step(&switched) <= step(&moved),
+                    "{name}, back {back}: a step of {} instead of {}",
+                    step(&switched),
+                    step(&moved)
+                );
+                assert!(switched == moved, "{name}, back {back}");
+            }
+        }
+    }
+
+    /// The sidechain history goes on with the strip: a key is as late as the devices before it.
+    #[test]
+    fn a_whole_strip_keeps_its_sidechain_history() {
+        let mut t = track(1);
+        t.slots = vec![Slot::Dev(limiter()), listen(0)];
+        let next = vec![copy(&t), master(2)];
+        let mut e = engine(vec![t, master(2)], 64);
+        for _ in 0..50 {
+            run(&mut e, &[0.25, 0.25], 2, 64, &[]);
+        }
+        let before = run(&mut e, &[0.25, 0.25], 2, 64, &[]);
+        assert!(before[0][0] > 0.2);
+        e.replace(Engine::build(next, SR, 64), &[(1, 1), (2, 2)]);
+        assert_eq!(run(&mut e, &[0.25, 0.25], 2, 64, &[]), before);
+    }
+
+    /// A rack chain that was off for want of its devices comes in with a ramp once it has them.
+    #[test]
+    fn a_rack_chain_that_waited_does_not_step_in() {
+        let chain = |active, devs| Chain {
+            vol: 0.0,
+            pan: 0.0,
+            active,
+            devs,
+        };
+        let cfgs = |chain| {
+            let mut t = track(1);
+            let chains = vec![chain];
+            t.slots = vec![Slot::Rack { enabled: true, chains }];
+            vec![t, master(2)]
+        };
+        let mut e = engine(cfgs(chain(false, vec![])), 64);
+        assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.0);
+        let dev = RackSlot {
+            dev: Some(gain(1.0)),
+            sidechain: None,
+        };
+        e.install(Engine::build(cfgs(chain(true, vec![dev])), SR, 64));
+        let out = run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+        assert!(out[0][0] < 0.05 && out[0][63] > 0.45, "{:?}", out[0]);
+    }
+
+    /// A waiting Group, Return or Master holds back what goes through it, and only that.
+    #[test]
+    fn a_waiting_bus_holds_back_what_goes_through_it() {
+        for (waiting, heard) in [(1, [0.0, 0.5, 0.0]), (3, [0.5, 0.0, 0.5]), (4, [0.0, 0.5, 0.0])] {
+            let mut g = cfg(1, Kind::Group);
+            g.sends = vec![DB_OFF];
+            let mut t = track(2);
+            t.parent = 1;
+            t.sends = vec![0.0];
+            let mut r = cfg(3, Kind::Return);
+            r.out = Out::Ext(Input::Stereo(1));
+            let mut cfgs = vec![g, t, r, master(4)];
+            for c in &mut cfgs {
+                c.out_ports = Ports { off: 0, n: 4 };
+                c.ready = c.id != waiting;
+            }
+            let mut e = engine(cfgs, 64);
+            let o = steady(&mut e, &[0.5, 0.5], 4);
+            assert_eq!([o[0], o[2], o[1]], heard, "strip {waiting} waits");
+        }
+    }
+
+    /// A strip that plays goes on while it waits for one more device. One that is switched on,
+    /// even by a MIDI map the UI has not seen yet, does not start without its devices.
+    #[test]
+    fn a_playing_strip_goes_on_and_a_switched_on_one_waits() {
+        let mut c = vec![track(1), master(2)];
+        let mut e = engine(copies(&c), 64);
+        assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.5);
+        c[0].ready = false;
+        assert!(e.sync(&c));
+        assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
+        e.install(Engine::build(copies(&c), SR, 64));
+        assert_eq!(run(&mut e, &[0.5, 0.5], 2, 64, &[])[0], [0.5; 64]);
+
+        let toggle = Map {
+            msg: [0x90, 1],
+            target: Target::Active(1),
+            min: 0.0,
+            max: 1.0,
+        };
+        // Twice within one block too.
+        e.apply_map(&toggle, 0x90, 127);
+        e.apply_map(&toggle, 0x90, 127);
+        run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+        for _ in 0..50 {
+            assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.0);
+        }
+        c[0].ready = true;
+        assert!(e.sync(&c));
+        for _ in 0..30 {
+            steady(&mut e, &[0.5, 0.5], 2);
+        }
+        assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.5);
     }
 
     #[test]

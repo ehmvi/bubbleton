@@ -41,7 +41,12 @@ pub const GAP: f32 = 6.0;
 const MISSING_RED: Color32 = Color32::from_rgb(230, 90, 80);
 const MISSING_TEXT: &str = "Plugin not found\n(right-click to delete)";
 const LOADING_TEXT: &str = "Loading...";
-const UNLOADED_TEXT: &str = "Off: unloaded to free memory\n(switch on to load it)";
+const UNLOADED_TEXT: &str = if cfg!(target_os = "linux") {
+    // See `ui::standby`.
+    "Off: uses no CPU, and no memory\nafter 10 minutes"
+} else {
+    "Off: unloaded to free memory\n(switch on to load it)"
+};
 const DROP_TEXT: &str = "Drop Audio Effects Here\n(click to browse plugins or add a Rack)";
 
 /// State owned by this module.

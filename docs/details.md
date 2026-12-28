@@ -23,8 +23,9 @@ This page covers platform details, file locations, Nix setup, and known limits.
   the running CPU architecture (`.clap`/`.vst3`/`.vst` on macOS, `.clap`/`.vst3`/`.so` on Linux). Missing plugins stay in
   their chains without losing their saved state until replaced or deleted.
 - **Crashing plugins (Linux)**: each plugin runs in a process of its own, so one that crashes or
-  freezes leaves the rest of the mix playing. It is started again once with its last settings,
-  then stays bypassed until you click its tile. A red sign on the tile marks a plugin that crashed.
+  freezes leaves the rest of the mix playing. It is started again once with its last settings.
+  If it fails again within 10 minutes, it stays bypassed until you click its tile. A red sign on the
+  tile marks a plugin that crashed.
 - **Offline by design**: Bubbleton makes no network requests and has no automatic update check.
 - **Themes**: Bubbleton ships with `Night` (default for new installs), `Pearl`, `Classic Dark`,
   `Classic Light`, `Cool Dark`, and `Warm Dark`, all with `scanlines: 0`. Custom `.json` theme files and Ableton Live `.ask` themes (Live 10
@@ -86,7 +87,7 @@ Because this repository uses SHA-256 Git object names, reference it as an archiv
 
 ```nix
 {
-  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.1.tar.gz";
+  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.5.tar.gz";
   inputs.bubbleton.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { nixpkgs, bubbleton, ... }: {
@@ -101,7 +102,7 @@ Because this repository uses SHA-256 Git object names, reference it as an archiv
 }
 ```
 
-To test a change before release, replace `refs/tags/v0.5.1` in the URL with the full commit ID.
+To test a change before release, replace `refs/tags/v0.5.5` in the URL with the full commit ID.
 Run `nix flake lock` and rebuild your configuration. Quit the running mixer from the tray
 before reopening it. Closing the window alone keeps the old process running.
 Make sure PipeWire is enabled (`services.pipewire.enable = true;`).

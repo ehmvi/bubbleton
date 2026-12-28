@@ -5,7 +5,8 @@
 //! something happens. Input and MIDI ask for a frame themselves. Everything else that is
 //! written by another thread is listed in [`App::watch`], which the shell looks at from a
 //! helper thread at the rate of the regular frames. A slow frame every [`HEARTBEAT`] keeps the
-//! tick going and catches what is not worth watching.
+//! tick going and catches what is not worth watching. `shell::wake`, which tells of an audio server
+//! that is back, ends a rest too.
 //!
 //! Nothing here can be forgotten quietly: a new field of [`App`], of its state, of the engine's
 //! handle or of the meters, and a new kind of device, do not compile until their rule is written.
@@ -24,8 +25,6 @@ const HEARTBEAT: Duration = Duration::from_millis(500);
 /// How long everything must have been still, so that a pause in speech, or work still running
 /// after a click, does not change the pace.
 pub(super) const HOLD: Duration = Duration::from_secs(2);
-/// How often a missing audio server is looked for.
-pub(super) const SERVER_RETRY: Duration = Duration::from_secs(1);
 
 /// True once something no longer matches the picture. Called on the helper thread too.
 type Check = Box<dyn Fn() -> bool + Send + Sync>;
@@ -156,7 +155,8 @@ impl App {
         let App {
             loading,
             scanning,
-            dirty,
+            // `save_waits` looks at it.
+            dirty: _,
             need_rebuild,
             need_sync,
             top_ui,
@@ -198,7 +198,7 @@ impl App {
         } = self;
         *loading
             || *scanning
-            || *dirty
+            || self.save_waits()
             || *need_rebuild
             || *need_sync
             || core.tick_waits()
@@ -603,9 +603,10 @@ mod tests {
     #[test]
     fn waiting_work_keeps_the_regular_rate() {
         type Set = fn(&mut App, bool);
-        let set: [(&str, Set); 5] = [
+        let set: [(&str, Set); 6] = [
             ("scan", |a, on| a.scanning = on),
             ("unsaved", |a, on| a.dirty = on),
+            ("unsaved, and noted", |a, on| a.core.unsaved = on),
             ("undo entry", |a, on| a.core.history.pending = on),
             ("monitor", |a, on| a.top_ui.monitor.open = on),
             ("rebuild", |a, on| a.need_rebuild = on),

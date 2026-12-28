@@ -34,6 +34,8 @@ pub mod panels;
 mod perfmon;
 pub mod prefs;
 pub mod rest;
+mod spares;
+mod standby;
 pub mod strip;
 pub mod style;
 pub mod topbar;
@@ -209,7 +211,8 @@ pub struct App {
     pub need_sync: bool,
 
     // ---- persistence -------------------------------------------------------------------
-    /// The session has unsaved changes.
+    /// The mixer was edited and `note_edits` has not passed it on yet. What still has to be
+    /// saved is [`App::unsaved`].
     pub dirty: bool,
     pub last_save: Instant,
 

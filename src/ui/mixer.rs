@@ -304,6 +304,6 @@ mod tests {
         run_frames(&mut g, 2);
         assert!(run_frames(&mut app, 2) > shapes);
         // Nothing changed the mixer.
-        assert!(!app.dirty);
+        assert!(!app.unsaved());
     }
 }

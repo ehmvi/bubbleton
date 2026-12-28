@@ -78,7 +78,8 @@ pub enum DevKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Health {
     Running,
-    /// Its plugin takes long to load. The device is bypassed until then.
+    /// Its plugin takes long to load. The device is bypassed until then, and its strip silent if
+    /// it did not play before ([`Processor::starting`]).
     Loading,
     /// Its plugin ended, as described, and is being started again.
     Restarting(String),
@@ -133,6 +134,16 @@ pub trait Processor: Send + Sync {
     }
     /// State bytes as stored (hex-encoded) in `PluginDesc::state`.
     fn state(&self) -> Vec<u8>;
+    /// Whether a plugin that answers reported an edit since its state was last read. True when
+    /// that is not known.
+    fn edited(&self) -> bool {
+        true
+    }
+    /// The state as the device has it now. `None` from a plugin that does not answer, or that
+    /// crashed before: [`Self::state`] then gives the last known one.
+    fn fresh_state(&self) -> Option<Vec<u8>> {
+        Some(self.state())
+    }
     fn set_state(&self, bytes: &[u8]);
     fn has_editor(&self) -> bool {
         false
@@ -163,6 +174,16 @@ pub trait Processor: Send + Sync {
     fn warning(&self) -> Option<String> {
         let past = || self.past_crash().map(|how| format!("{how} and was started again"));
         self.health().trouble().or_else(past)
+    }
+    /// The plugin has yet to load for the first time, and still may. A strip that needs it
+    /// plays without it until then.
+    fn starting(&self) -> bool {
+        false
+    }
+    /// The plugin runs, or is about to, but its first blocks are not back yet, so [`Self::process`] passes
+    /// the input on. A strip that comes in is silent until then.
+    fn settling(&self) -> bool {
+        false
     }
     /// Starts a plugin again that crashed or does not answer, with its last known state.
     fn reload(&self) {}
@@ -407,6 +428,65 @@ fn load_slots(
     load_slots_where(descs, strip_active, &|_| true, sr, max_block, errors)
 }
 
+/// [`load_chain_active`] for several strips at once, each given as whether it is active and its
+/// chain. Plugins of all of them load side by side where [`pool`](crate::plugin::pool) allows it.
+/// Each strip is handed to `done` with its index as soon as its own devices are loaded, on
+/// whatever thread loaded the last one.
+pub fn load_chains_active(
+    strips: &[(bool, Vec<PluginDesc>)],
+    sr: f64,
+    max_block: usize,
+    done: &(dyn Fn(usize, Vec<Live>) + Sync),
+) {
+    fn fill<'d>((active, descs): &'d (bool, Vec<PluginDesc>), one: &mut LoadOne<'d, '_>) -> Vec<Live> {
+        let wanted = |d: &PluginDesc, rack, chain| should_load(*active, d.enabled, rack, chain);
+        fill_slots(descs, &wanted, one)
+    }
+    let mut descs = Vec::new();
+    // For each strip its first place in `descs`, and the results that are there.
+    let mut parts = Vec::new();
+    for (i, strip) in strips.iter().enumerate() {
+        let first = descs.len();
+        let live = fill(strip, &mut |d| {
+            descs.push((i, d));
+            Err(String::new())
+        });
+        if descs.len() == first {
+            // Nothing to wait for.
+            done(i, live);
+        }
+        let results: Vec<Option<Result<DeviceRef, String>>> = (first..descs.len()).map(|_| None).collect();
+        parts.push((first, parking_lot::Mutex::new(results)));
+    }
+    let (owners, descs): (Vec<usize>, Vec<&PluginDesc>) = descs.into_iter().unzip();
+    crate::plugin::pool::load_each(&descs, sr, max_block, &|j, loaded| {
+        let i = owners[j];
+        let (first, results) = &parts[i];
+        let mut results = results.lock();
+        results[j - first] = Some(loaded);
+        if results.iter().all(Option::is_some) {
+            let mut loaded = std::mem::take(&mut *results).into_iter().flatten();
+            let mut next = |_: &PluginDesc| loaded.next().unwrap_or_else(|| Err("Could not load".into()));
+            done(i, fill(&strips[i], &mut next));
+        }
+    });
+}
+
+/// Gives the device of one description, or the error that keeps it out.
+type LoadOne<'d, 'a> = dyn FnMut(&'d PluginDesc) -> Result<DeviceRef, String> + 'a;
+
+/// Loads all devices `slots` asks for, then lets it place them. `slots` runs twice and must ask
+/// for the same devices in the same order.
+fn load_together<'d, T>(sr: f64, max_block: usize, slots: impl Fn(&mut LoadOne<'d, '_>) -> T) -> T {
+    let mut descs = Vec::new();
+    slots(&mut |d| {
+        descs.push(d);
+        Err(String::new())
+    });
+    let mut loaded = crate::plugin::pool::load(&descs, sr, max_block).into_iter();
+    slots(&mut |_| loaded.next().unwrap_or_else(|| Err("Could not load".into())))
+}
+
 fn load_slots_where(
     descs: &[PluginDesc],
     strip_active: Option<bool>,
@@ -418,13 +498,24 @@ fn load_slots_where(
     let wanted = |d: &PluginDesc, rack, chain| {
         now(d) && strip_active.is_none_or(|active| should_load(active, d.enabled, rack, chain))
     };
-    let one = |d: &PluginDesc, errors: &mut Vec<String>| match load(d, sr, max_block) {
-        Ok(dev) => Ok(dev),
-        Err(e) => {
-            errors.push(format!("{}: {}", d.name, e));
-            Err(e)
-        }
-    };
+    let (live, failed) = load_together(sr, max_block, |one| {
+        let mut failed = Vec::new();
+        let live = fill_slots(descs, &wanted, &mut |d| {
+            one(d).inspect_err(|e| failed.push(format!("{}: {}", d.name, e)))
+        });
+        (live, failed)
+    });
+    errors.extend(failed);
+    live
+}
+
+/// One live entry per description: what `one` gives for a wanted device, an empty slot for the
+/// others. `wanted` is told whether the rack and the chain around a device are on.
+fn fill_slots<'d>(
+    descs: &'d [PluginDesc],
+    wanted: &dyn Fn(&PluginDesc, bool, bool) -> bool,
+    one: &mut LoadOne<'d, '_>,
+) -> Vec<Live> {
     descs
         .iter()
         .map(|d| match &d.chains {
@@ -438,7 +529,7 @@ fn load_slots_where(
                                 if p.is_rack() || !wanted(p, d.enabled, c.active) {
                                     None
                                 } else {
-                                    one(p, errors).ok()
+                                    one(p).ok()
                                 }
                             })
                             .collect()
@@ -446,7 +537,7 @@ fn load_slots_where(
                     .collect(),
             ),
             None if !wanted(d, true, true) => Live::Unloaded,
-            None => match one(d, errors) {
+            None => match one(d) {
                 Ok(dev) => Live::Dev(dev),
                 Err(e) => Live::Missing(e),
             },
@@ -456,10 +547,15 @@ fn load_slots_where(
 
 /// Copies the current state of every live device into its description (`state` as lower-case
 /// hex). `descs` and `live` are parallel. Missing and unloaded devices keep their stored state.
-pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) {
+/// True when a state changed.
+pub fn sync_states(descs: &mut [PluginDesc], live: &[Live]) -> bool {
+    let mut changed = false;
     for (d, dev) in pairs(descs, live) {
-        d.state = crate::model::hex_encode(&dev.imp.state());
+        let state = crate::model::hex_encode(&dev.imp.state());
+        changed |= d.state != state;
+        d.state = state;
     }
+    changed
 }
 
 /// Every live device of a chain with the description it belongs to, devices inside racks
@@ -642,6 +738,9 @@ pub(crate) mod slow {
         if key.ends_with("-fail") {
             return Err("Not a plugin".into());
         }
+        if key.starts_with("echo") {
+            return Ok((DevKind::Clap, super::echo::load()));
+        }
         let (_, imp) = crate::builtin::create(crate::model::BUILTIN_UTILITY).ok_or("no utility")?;
         let loaded = Loaded {
             name: "Slow".into(),
@@ -649,6 +748,78 @@ pub(crate) mod slow {
             imp,
         };
         Ok((DevKind::Clap, loaded))
+    }
+}
+
+/// What the [`slow`] test plugins with a key that starts with "echo" are: an effect that repeats
+/// its input for ever, until it is prepared again. The first byte of its state is its level in %.
+#[cfg(test)]
+pub(crate) mod echo {
+    use super::{Health, Loaded, Processor};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::Duration;
+
+    pub(crate) struct Echo {
+        state: Mutex<Vec<u8>>,
+        pub(crate) past: Mutex<Vec<f32>>,
+        /// Whether it reports to have crashed.
+        pub(crate) crashed: AtomicBool,
+        /// Whether it hangs. The next read of its state ends that, much later.
+        pub(crate) hangs: AtomicBool,
+    }
+
+    pub(super) fn load() -> Loaded {
+        let imp = Echo {
+            state: Mutex::new(vec![100]),
+            past: Mutex::default(),
+            crashed: AtomicBool::new(false),
+            hangs: AtomicBool::new(false),
+        };
+        Loaded {
+            name: "Echo".into(),
+            cid: String::new(),
+            imp: Box::new(imp),
+        }
+    }
+
+    impl Processor for Echo {
+        fn prepare(&self, _: f64, _: usize) {
+            *self.past.lock() = vec![0.0; 100];
+        }
+        fn process(&self, l: &mut [f32], r: &mut [f32]) {
+            let level = self.state.lock().first().map_or(1.0, |&s| f32::from(s) / 100.0);
+            let mut past = self.past.lock();
+            for (l, r) in l.iter_mut().zip(r) {
+                let old = past.remove(0);
+                past.push(old * 0.9 + *l);
+                (*l, *r) = ((*l + old) * level, (*r + old) * level);
+            }
+        }
+        fn state(&self) -> Vec<u8> {
+            self.state.lock().clone()
+        }
+        fn fresh_state(&self) -> Option<Vec<u8>> {
+            if self.hangs.load(Relaxed) {
+                std::thread::sleep(Duration::from_secs(6));
+                self.hangs.store(false, Relaxed);
+                return None;
+            }
+            Some(self.state())
+        }
+        fn set_state(&self, bytes: &[u8]) {
+            *self.state.lock() = bytes.to_vec();
+        }
+        fn health(&self) -> Health {
+            if self.crashed.load(Relaxed) {
+                Health::Crashed("crashed".into())
+            } else {
+                Health::Running
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
 }
 

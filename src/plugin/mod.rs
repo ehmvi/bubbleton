@@ -12,6 +12,7 @@ pub mod editor;
 pub mod host_thread;
 #[cfg(target_os = "linux")]
 pub mod isolated;
+pub(crate) mod pool;
 pub mod scan;
 pub mod vst2;
 pub mod vst2_abi;

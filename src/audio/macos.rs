@@ -114,9 +114,27 @@ pub fn all_sources(is_input: bool) -> Vec<Dev> {
     devices(is_input)
 }
 
-/// The UI also checks for an available playback device before retrying.
-pub fn server_reachable() -> bool {
-    cpal::default_host().devices().is_ok()
+/// Waits for a playback device to start audio with, looking once a second.
+pub struct Wait(Cell<Instant>);
+
+impl Wait {
+    pub fn start() -> Self {
+        Self(Cell::new(Instant::now()))
+    }
+
+    /// True when it is time to start audio. Polled every tick.
+    pub fn ready(&self) -> bool {
+        if self.0.get().elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.0.set(Instant::now());
+        cpal::default_host().devices().is_ok() && !devices(false).is_empty()
+    }
+
+    /// Time until [`Self::ready`] looks again.
+    pub fn next_poll(&self) -> Duration {
+        Duration::from_secs(1).saturating_sub(self.0.get().elapsed())
+    }
 }
 
 /// CoreMIDI sources listed by the names shown in Audio MIDI Setup.
