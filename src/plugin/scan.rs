@@ -1,13 +1,15 @@
 //! Scan VST2 candidates without loading them. VST3 and CLAP modules
-//! share a bounded-lifetime probe child. A crash or timeout loses only
-//! the current module, and the next scan retries all failures.
+//! are probed by a few bounded-lifetime children at once. A crash or timeout
+//! loses only the current module, and the next scan retries all failures.
 use crate::model::Entry;
 use crate::persist::{self, ScanCache};
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -21,6 +23,10 @@ pub const SCAN_ARG: &str = "--scan-modules";
 /// Per-module deadline, independent of previous modules in this child.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 const MODULES_PER_CHILD: usize = 40;
+/// A module past its deadline whose child did next to nothing for this part of it hangs.
+const QUIET: u32 = 12;
+/// Most probe children at once.
+const MAX_CHILDREN: usize = 4;
 
 /// Largest answer read from a probe child; more is bad output.
 const MAX_ANSWER: usize = 1 << 20;
@@ -31,6 +37,8 @@ pub struct ProbeCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub deadline: Duration,
+    /// Most children running at once.
+    pub children: usize,
 }
 
 impl ProbeCommand {
@@ -43,7 +51,20 @@ impl ProbeCommand {
             program,
             args: vec![SCAN_ARG.into()],
             deadline: PROBE_DEADLINE,
+            children: probe_children(std::thread::available_parallelism().map_or(1, |n| n.get())),
         })
+    }
+}
+
+/// How many children to run on a machine with `cpus` logical processors. Half of them stay free
+/// for the mixer and other programs, so a machine with two or three scans one module at a time.
+/// Choice: so does macOS. A child there does not die with the application, so several could be
+/// left behind by hung plugins, and the gain has not been measured.
+fn probe_children(cpus: usize) -> usize {
+    if cfg!(target_os = "macos") {
+        1
+    } else {
+        (cpus / 2).clamp(1, MAX_CHILDREN)
     }
 }
 
@@ -69,6 +90,10 @@ impl Report {
 /// Blocking scan for the worker. Never load a third-party module in the
 /// application, even when the probe executable cannot be started.
 pub fn scan(dirs: &[String]) -> Report {
+    // Adding a folder starts a scan even while one runs. It waits here, so there is never a
+    // second set of children, and it finds the first one's answers in the cache.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock();
     scan_report(
         dirs,
         ProbeCommand::this_program().as_ref(),
@@ -79,17 +104,9 @@ pub fn scan(dirs: &[String]) -> Report {
 /// Scan with an explicit command and cache. No command means that uncached
 /// modules fail closed.
 pub fn scan_report(dirs: &[String], cmd: Option<&ProbeCommand>, cache_file: &Path) -> Report {
-    let mut child = None;
-    let mut probe = |path: &str| {
-        let Some(cmd) = cmd else { return vec![] };
-        if !module_path(Path::new(path)).is_file() {
-            return vec![];
-        }
-        if cmd.args.last().is_some_and(|arg| arg == SCAN_ARG) {
-            probe_next(&mut child, cmd, path)
-        } else {
-            probe_in_child(cmd, path).unwrap_or_default()
-        }
+    let mut probe = |paths: &[String]| match cmd {
+        Some(cmd) => probe_all(cmd, paths),
+        None => vec![vec![]; paths.len()],
     };
     scan_to(
         dirs,
@@ -112,7 +129,7 @@ pub fn scan_using(dirs: &[String], probe: Option<&ProbeCommand>, cache_file: &Pa
         dirs,
         &mut Probes {
             is_vst2: &super::vst2::looks_like_vst2,
-            probe: &mut enumerate,
+            probe: &mut |paths| paths.iter().map(|p| enumerate(p)).collect(),
             module: &module_path,
         },
         cache_file,
@@ -145,7 +162,8 @@ fn scan_to(dirs: &[String], probes: &mut Probes, cache_file: &Path) -> Report {
 
 struct Probes<'a> {
     is_vst2: &'a dyn Fn(&Path) -> bool,
-    probe: &'a mut dyn FnMut(&str) -> Vec<Entry>,
+    /// One answer per path, in the same order.
+    probe: &'a mut dyn FnMut(&[String]) -> Vec<Vec<Entry>>,
     module: &'a dyn Fn(&Path) -> PathBuf,
 }
 
@@ -163,20 +181,37 @@ fn scan_with(dirs: &[String], probes: &mut Probes, cache: &mut ScanCache) -> Rep
         entries: walk.vst2,
         failed: vec![],
     };
+    // In walk order: a module with its stamp and cached entries (`None`: to be probed), or the
+    // name of one that cannot be probed.
+    let mut found = Vec::with_capacity(walk.modules.len());
+    let mut misses = vec![];
     for path in walk.modules {
         // Plugin paths are text in the session and in the probe protocol. A
         // name that is not UTF-8 cannot be opened under its lossy spelling.
         let Some(key) = path.to_str().map(str::to_owned) else {
-            report
-                .failed
-                .push(format!("{} (the name is not valid UTF-8)", path.display()));
+            found.push(Err(format!("{} (the name is not valid UTF-8)", path.display())));
             continue;
         };
         let stamp = stamp(&(probes.module)(&path));
-        let entries = match old.remove(&key) {
-            Some((m, s, entries)) if stamp != (0, 0) && (m, s) == stamp && !entries.is_empty() => entries,
-            _ => (probes.probe)(&key),
+        let cached = match old.remove(&key) {
+            Some((m, s, entries)) if stamp != (0, 0) && (m, s) == stamp && !entries.is_empty() => Some(entries),
+            _ => {
+                misses.push(key.clone());
+                None
+            }
         };
+        found.push(Ok((key, stamp, cached)));
+    }
+    let mut answers = (probes.probe)(&misses).into_iter();
+    for module in found {
+        let (key, stamp, cached) = match module {
+            Ok(module) => module,
+            Err(name) => {
+                report.failed.push(name);
+                continue;
+            }
+        };
+        let entries = cached.or_else(|| answers.next()).unwrap_or_default();
         if entries.is_empty() {
             report.failed.push(key);
         } else {
@@ -310,26 +345,23 @@ fn spawn(cmd: &ProbeCommand, bundle: Option<&str>) -> std::io::Result<Child> {
     c.stdout(Stdio::piped()).stderr(Stdio::null());
     // Its own process group, so a timeout also kills whatever the plugin forked.
     c.process_group(0);
-    #[cfg(target_os = "linux")]
-    // SAFETY: only async-signal-safe syscalls between fork and exec.
-    unsafe {
-        c.pre_exec(|| {
-            // Dies with the scan thread that waits for it.
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            // Every inherited descriptor above stderr closes at exec, even one some library
-            // opened without O_CLOEXEC (Rust's own are CLOEXEC already). Linux 5.11+; on older
-            // kernels this fails and only CLOEXEC applies.
-            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
-            libc::syscall(
-                libc::SYS_close_range,
-                3 as libc::c_uint,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            );
-            Ok(())
-        });
-    }
+    // No `pre_exec`: with one, the child starts by `fork`, which makes every page of the mixer copy
+    // on write and stops its audio for milliseconds. The rest of the set-up is `child_setup`'s.
     c.spawn()
+}
+
+/// The child side of [`spawn`], before any plugin is loaded.
+fn child_setup() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain syscalls, made before anything here opened a descriptor or started a thread.
+    unsafe {
+        // Dies with the scan thread that waits for it, so also when the program quits. If that
+        // is over already, standard input has ended and there is nothing to do.
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        // Close what some library in the mixer opened without O_CLOEXEC (Rust's own files are
+        // never inherited).
+        libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, 0);
+    }
 }
 
 struct ProbeChild {
@@ -346,11 +378,26 @@ impl Drop for ProbeChild {
 }
 
 impl ProbeChild {
-    fn request(&mut self, path: &str, deadline: Duration) -> Option<Vec<Entry>> {
+    /// Waits for `deadline`, and longer for a child that is at work and was slowed down by others:
+    /// until its fair share of the time reaches `deadline` too. So a scan with several children
+    /// gives up no module that one child would have found, and never waits longer than that one.
+    fn request(&mut self, path: &str, deadline: Duration, fair: &dyn Fn() -> Duration) -> Option<Vec<Entry>> {
         self.remaining -= 1;
         let end = Instant::now() + deadline;
+        let quiet = deadline / QUIET;
+        let group = self.child.id();
+        let mut before: Option<Work> = None;
+        let mut more = || {
+            let now = Work::of(group);
+            let Some(before) = before.replace(now) else {
+                return Some(end);
+            };
+            let left = deadline.saturating_sub(fair());
+            (now.much_since(before, quiet) && !left.is_zero())
+                .then(|| Instant::now() + left.min(quiet).max(Duration::from_millis(1)))
+        };
         writeln!(self.child.stdin.as_mut()?, "{path}").ok()?;
-        let answer = read_until(self.child.stdout.as_mut()?, end, true)?;
+        let answer = read_until(self.child.stdout.as_mut()?, end - quiet, true, &mut more)?;
         let entries = serde_json::from_slice::<Option<Vec<Entry>>>(&answer)
             .ok()?
             .unwrap_or_default();
@@ -365,7 +412,146 @@ impl ProbeChild {
     }
 }
 
-fn probe_next(slot: &mut Option<ProbeChild>, cmd: &ProbeCommand, path: &str) -> Vec<Entry> {
+/// Modules that may share files, by the best guess from the path alone: the vendor's folder below
+/// the plugin folder (`~/.vst3/Vendor/Plugin.vst3`), or the plugin itself when it lies directly in
+/// there. Outside the usual plugin folders it is the folder the module is in. The Windows plugins
+/// of yabridge share a Wine prefix.
+fn family(path: &str) -> String {
+    let path = path.to_lowercase();
+    let mut folders: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let file = folders.pop().unwrap_or_default();
+    if folders.contains(&"yabridge") {
+        return "yabridge".into();
+    }
+    let is_root = |p: &&str| matches!(p.trim_start_matches('.'), "clap" | "vst" | "vst3" | "lxvst");
+    let vendor = match folders.iter().rposition(is_root) {
+        Some(root) => folders.get(root + 1),
+        None => folders.last(),
+    };
+    // The CLAP and the VST3 of one plugin are one family too.
+    vendor
+        .map_or_else(|| file.rsplit_once('.').map_or(file, |(stem, _)| stem), |v| v)
+        .into()
+}
+
+/// What the scan threads share.
+struct Queue<'a> {
+    /// Modules still to be probed.
+    waiting: Vec<usize>,
+    /// Families being probed, one module each.
+    busy: Vec<&'a str>,
+    /// Time so far, divided between the modules being probed: what each would have had alone, if
+    /// they slowed each other down as much as they can.
+    fair: Duration,
+    since: Instant,
+    answers: Vec<Vec<Entry>>,
+    /// Modules that failed before their deadline.
+    again: Vec<usize>,
+}
+
+impl Queue<'_> {
+    /// To be called before `busy` changes.
+    fn fair(&mut self) -> Duration {
+        let now = Instant::now();
+        self.fair += (now - self.since) / self.busy.len().max(1) as u32;
+        self.since = now;
+        self.fair
+    }
+}
+
+/// Probes `paths` with up to `cmd.children` children at once, never two modules of one family.
+/// One answer per path, in the same order; empty for a module that failed.
+fn probe_all(cmd: &ProbeCommand, paths: &[String]) -> Vec<Vec<Entry>> {
+    let families: Vec<String> = paths.iter().map(|p| family(p)).collect();
+    let distinct = families.iter().collect::<HashSet<_>>().len();
+    let workers = cmd.children.min(distinct).max(1);
+    // Neighbours in a folder are often one vendor's even without a folder of their own. Hand out
+    // modules from `workers` distant places in turn, so that they rarely start together.
+    let stride = paths.len().div_ceil(workers).max(1);
+    let queue = Mutex::new(Queue {
+        waiting: (0..stride)
+            .flat_map(|first| (first..paths.len()).step_by(stride))
+            .collect(),
+        busy: vec![],
+        fair: Duration::ZERO,
+        since: Instant::now(),
+        answers: vec![vec![]; paths.len()],
+        again: vec![],
+    });
+    let freed = Condvar::new();
+    let work = || {
+        let mut child = None;
+        let mut q = queue.lock();
+        while !q.waiting.is_empty() {
+            let free = q.waiting.iter().position(|&i| !q.busy.contains(&&*families[i]));
+            let Some(at) = free else {
+                freed.wait(&mut q);
+                continue;
+            };
+            let i = q.waiting.remove(at);
+            let from = q.fair();
+            q.busy.push(&families[i]);
+            drop(q);
+            let start = Instant::now();
+            let fair = || queue.lock().fair() - from;
+            // A panic must not leave the family busy, with other threads waiting for it.
+            let probe = AssertUnwindSafe(|| probe_one(&mut child, cmd, &paths[i], &fair));
+            let entries = catch_unwind(probe).unwrap_or_default();
+            q = queue.lock();
+            q.fair();
+            q.busy.retain(|f| *f != families[i]);
+            freed.notify_all();
+            if entries.is_empty() && start.elapsed() < cmd.deadline {
+                q.again.push(i);
+            }
+            q.answers[i] = entries;
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            // Without another thread, the ones there are do all the work.
+            let _ = std::thread::Builder::new().name("scan".into()).spawn_scoped(s, work);
+        }
+        work();
+    });
+    let Queue {
+        mut answers, mut again, ..
+    } = queue.into_inner();
+    if workers > 1 {
+        // A module may only have failed because another one was starting. Ask again with nothing
+        // else running, but not after a timeout, which would cost another minute.
+        let mut child = None;
+        again.sort_unstable();
+        for i in again {
+            answers[i] = probe_one(&mut child, cmd, &paths[i], &|| Duration::MAX);
+        }
+    }
+    answers
+}
+
+/// `fair` is the time the module has had, less what others may have taken from it.
+fn probe_one(
+    child: &mut Option<ProbeChild>,
+    cmd: &ProbeCommand,
+    path: &str,
+    fair: &dyn Fn() -> Duration,
+) -> Vec<Entry> {
+    if !module_path(Path::new(path)).is_file() {
+        return vec![];
+    }
+    if cmd.args.last().is_some_and(|arg| arg == SCAN_ARG) {
+        probe_next(child, cmd, path, fair)
+    } else {
+        probe_in_child(cmd, path).unwrap_or_default()
+    }
+}
+
+fn probe_next(
+    slot: &mut Option<ProbeChild>,
+    cmd: &ProbeCommand,
+    path: &str,
+    fair: &dyn Fn() -> Duration,
+) -> Vec<Entry> {
     if path.contains(['\n', '\r']) {
         return vec![];
     }
@@ -377,7 +563,7 @@ fn probe_next(slot: &mut Option<ProbeChild>, cmd: &ProbeCommand, path: &str) -> 
         });
     }
     let Some(child) = slot else { return vec![] };
-    let answer = child.request(path, cmd.deadline);
+    let answer = child.request(path, cmd.deadline, fair);
     if answer.is_none() || child.remaining == 0 {
         *slot = None;
     }
@@ -389,7 +575,10 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
     let mut child = spawn(cmd, Some(bundle))?;
     let end = Instant::now() + cmd.deadline;
     let pid = child.id() as libc::pid_t;
-    let answer = child.stdout.as_mut().and_then(|out| read_until(out, end, false));
+    let answer = child
+        .stdout
+        .as_mut()
+        .and_then(|out| read_until(out, end, false, &mut || None));
     let exited = answer.is_some() && exited_by(pid, end);
     // SAFETY: plain syscall; the child is not reaped yet, so its pid (= the group id) is not
     // reused.
@@ -401,12 +590,62 @@ fn probe_in_child(cmd: &ProbeCommand, bundle: &str) -> std::io::Result<Vec<Entry
     Ok(parse_answer(&answer.unwrap_or_default(), bundle).unwrap_or_default())
 }
 
-/// Poll to a fixed deadline without a reader thread left behind after a crash.
-fn read_until(out: &mut std::process::ChildStdout, end: Instant, one_line: bool) -> Option<Vec<u8>> {
+/// What the processes of a group have done so far.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    cpu: Duration,
+    /// Grows with everything read from disk, swap included.
+    disk: u64,
+}
+
+impl Work {
+    /// Nothing on macOS, where a child never has company that could slow it down.
+    fn of(group: u32) -> Work {
+        let mut work = Work::default();
+        if cfg!(target_os = "macos") {
+            return work;
+        }
+        // SAFETY: a plain call.
+        let tick = 1.0 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(stat) = std::fs::read_to_string(process.path().join("stat")) else {
+                continue;
+            };
+            // After the name, which may hold anything: state, parent, group, ... (proc_pid_stat(5)).
+            let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or_default().split_whitespace().collect();
+            let field = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+            if field(2) != u64::from(group) {
+                continue;
+            }
+            work.cpu += Duration::from_secs_f64((field(11) + field(12)) as f64 * tick);
+            let io = std::fs::read_to_string(process.path().join("io")).unwrap_or_default();
+            let read = io.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.parse().ok());
+            work.disk += field(9) + read.unwrap_or(0);
+        }
+        work
+    }
+
+    /// Whether this is more than the housekeeping of a plugin that hangs.
+    fn much_since(self, before: Work, time: Duration) -> bool {
+        self.disk > before.disk || self.cpu.saturating_sub(before.cpu) > time / 20
+    }
+}
+
+/// Poll to a deadline without a reader thread left behind after a crash. At the deadline, `more`
+/// may name another one.
+fn read_until(
+    out: &mut std::process::ChildStdout,
+    mut end: Instant,
+    one_line: bool,
+    more: &mut dyn FnMut() -> Option<Instant>,
+) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let left = end.checked_duration_since(Instant::now())?;
+        let Some(left) = end.checked_duration_since(Instant::now()) else {
+            end = more()?;
+            continue;
+        };
         let mut pfd = libc::pollfd {
             fd: out.as_raw_fd(),
             events: libc::POLLIN,
@@ -497,6 +736,7 @@ pub fn probe_child_main(bundle: Option<OsString>) -> ! {
     let Some(bundle) = bundle else {
         unsafe { libc::_exit(2) }
     };
+    child_setup();
     let mut out = answer_pipe();
     let classes: Vec<Class> = enumerate(&bundle.to_string_lossy())
         .into_iter()
@@ -530,6 +770,7 @@ fn answer_pipe() -> std::fs::File {
 
 /// Multi-module child. Exit without running arbitrary plugin destructors.
 pub fn scan_child_main() -> ! {
+    child_setup();
     let mut out = answer_pipe();
     for path in std::io::stdin().lock().lines().map_while(Result::ok) {
         let entries = enumerate(&path);
@@ -544,7 +785,6 @@ pub fn scan_child_main() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
     use std::fs;
 
     /// `fixtures/plugins` of the repository, or `None` (with a note) when it is not there, as in the
@@ -625,7 +865,7 @@ mod tests {
                 .collect()
         }
         fn run(&self, dirs: &[&Path], cache: &mut ScanCache) -> Vec<Entry> {
-            let mut probe = |p: &str| self.probe(p);
+            let mut probe = |paths: &[String]| paths.iter().map(|p| self.probe(p)).collect();
             let mut probes = Probes {
                 is_vst2: &fake_vst2,
                 probe: &mut probe,
@@ -743,7 +983,7 @@ mod tests {
         let one = bundle(&bad, "One", b"1234");
         fs::write(one.join("classes.txt"), "One").unwrap();
         let f = Fake::new();
-        let mut probe = |p: &str| f.probe(p);
+        let mut probe = |paths: &[String]| paths.iter().map(|p| f.probe(p)).collect();
         let mut probes = Probes {
             is_vst2: &fake_vst2,
             probe: &mut probe,
@@ -857,13 +1097,9 @@ mod tests {
         ];
 
         let calls = Mutex::new(Vec::<String>::new());
-        let mut probe = |p: &str| {
-            calls.lock().push(p.to_string());
-            if crate::device::is_clap_path(p) {
-                super::super::clap::probe(p)
-            } else {
-                super::super::vst3::probe(p)
-            }
+        let mut probe = |paths: &[String]| {
+            calls.lock().extend_from_slice(paths);
+            paths.iter().map(|p| enumerate(p)).collect()
         };
         let mut probes = Probes {
             is_vst2: &super::super::vst2::looks_like_vst2,
@@ -998,6 +1234,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into(), "sh".into()],
             deadline,
+            children: 1,
         }
     }
 
@@ -1089,11 +1326,10 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn bad_children() {
-        use std::os::fd::IntoRawFd;
         let d = tmp_dir("children");
         let p = d.join("plugins");
         let log = d.join("log");
-        for stem in ["Hang", "Crash", "Rubbish", "Fail", "Zeta", "Fds", "Alpha"] {
+        for stem in ["Hang", "Crash", "Rubbish", "Fail", "Zeta", "Env", "Alpha"] {
             bundle(&p, stem, b"x");
         }
         let script = format!(
@@ -1103,27 +1339,22 @@ case "$1" in
 *Crash.vst3) kill -SEGV $$;;
 *Rubbish.vst3) echo hello;;
 *Fail.vst3) echo '[]'; exit 3;;
-*Fds.vst3)
-  # Only stdin, stdout and stderr are inherited, and the environment is the cleaned one.
-  for f in /proc/$$/fd/*; do n=${{f##*/}}; if [ "$n" -gt 2 ] && [ -e "$f" ]; then exit 4; fi; done
+*Env.vst3)
+  # The environment is the cleaned one.
   if [ -n "${{PIPEWIRE_REMOTE+x}}${{DISPLAY+x}}" ] || [ -z "$HOME" ]; then exit 5; fi
-  echo '[{{"name":"fds","cid":"{GOOD_CID}"}}]';;
+  echo '[{{"name":"env","cid":"{GOOD_CID}"}}]';;
 *) n=${{1##*/}}; echo "[{{\"name\":\"${{n%.vst3}}\",\"cid\":\"{GOOD_CID}\"}}]";;
 esac"#,
             log = log.display()
         );
-        // An inherited descriptor without O_CLOEXEC must not reach the child.
-        let leak = fs::File::open("/dev/null").unwrap().into_raw_fd();
-        unsafe { libc::fcntl(leak, libc::F_SETFD, 0) };
         let cmd = sh(&script, Duration::from_millis(1500));
         let dirs = vec![p.to_string_lossy().into_owned()];
         let cache_file = d.join("cache.json");
         let t0 = Instant::now();
         let l = scan_using(&dirs, Some(&cmd), &cache_file);
         let took = t0.elapsed();
-        unsafe { libc::close(leak) };
         let names: Vec<&str> = l.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["Alpha", "fds", "Zeta"]);
+        assert_eq!(names, vec!["Alpha", "env", "Zeta"]);
         assert!(
             took >= Duration::from_millis(1400) && took < Duration::from_secs(6),
             "{took:?}"
@@ -1167,23 +1398,202 @@ esac"#,
             Duration::from_secs(2),
         );
         cmd.args.push(SCAN_ARG.into());
+        let alone = &|| Duration::MAX;
         let mut slot = None;
         for _ in 0..40 {
-            assert!(probe_next(&mut slot, &cmd, "empty").is_empty());
+            assert!(probe_next(&mut slot, &cmd, "empty", alone).is_empty());
         }
         assert!(slot.is_none());
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
         cmd.deadline = Duration::from_millis(300);
         let start = Instant::now();
-        assert!(probe_next(&mut slot, &cmd, "hang").is_empty());
+        assert!(probe_next(&mut slot, &cmd, "hang", alone).is_empty());
         assert!(start.elapsed() >= Duration::from_millis(285));
         assert!(slot.is_none());
         cmd.deadline = Duration::from_secs(2);
-        probe_next(&mut slot, &cmd, "next");
+        probe_next(&mut slot, &cmd, "next", alone);
         assert!(slot.is_some());
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
         drop(slot);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn children_leave_half_the_processors_free() {
+        let few = |cpus| if cfg!(target_os = "macos") { 1 } else { cpus };
+        assert_eq!([1, 2, 3].map(probe_children), [1; 3]);
+        assert_eq!([4, 6, 8, 64].map(probe_children), [2, 3, 4, 4].map(few));
+    }
+
+    /// Streaming children that note their pid in `<dir>/pids` and each request in `<dir>/log`.
+    /// `$live` lists the requests being answered now; `cases` are the arms of the shell `case` that
+    /// answers `$path`, before the default one: a class named like the bundle.
+    #[cfg(target_os = "linux")]
+    fn streaming(dir: &Path, cases: &str, deadline: Duration, children: usize) -> ProbeCommand {
+        fs::create_dir_all(dir.join("live")).unwrap();
+        let mut cmd = sh(
+            &format!(
+                r#"cd '{dir}'; echo $$ >> pids
+live() {{ set -- live/*; echo $#; }}
+while IFS= read -r path; do
+    name=${{path##*/}}; name=${{name%.vst3}}
+    echo "$name" >> log; : > "live/$name"; live >> together
+    answer='[{{"name":"'$name'","path":"'$path'","cid":"{GOOD_CID}","vst3":true}}]'
+    case "$name" in
+{cases}
+    esac
+    rm -f "live/$name"
+    echo "$answer"
+done"#,
+                dir = dir.display()
+            ),
+            deadline,
+        );
+        cmd.args.push(SCAN_ARG.into());
+        cmd.children = children;
+        cmd
+    }
+
+    /// Several children work at once, never more than asked for, and what comes out (catalogue,
+    /// failures, their order, cache) is what one child gives. Crashes, hangs and rubbish cost only
+    /// the module that caused them, and no child is left.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn several_children_give_what_one_gives() {
+        let d = tmp_dir("several");
+        let p = d.join("vst3");
+        let bad = [7, 40, 41];
+        for i in 0..100 {
+            let stem = if bad.contains(&i) { "Bad" } else { "Good" };
+            bundle(&p, &format!("P{i:02}{stem}"), b"x");
+        }
+        let dirs = vec![p.to_string_lossy().into_owned()];
+        let run = |children: usize, meet: &str| {
+            let out = d.join(format!("run{children}"));
+            let cases = format!("P07Bad) kill -SEGV $$;;\nP40Bad) exec sleep 1000;;\nP41Bad) answer=hello;;\n{meet}");
+            let cmd = streaming(&out, &cases, Duration::from_secs(5), children);
+            let cache_file = out.join("cache.json");
+            let report = scan_report(&dirs, Some(&cmd), &cache_file);
+            for pid in fs::read_to_string(out.join("pids")).unwrap().lines() {
+                assert!(gone(pid), "{pid} still running");
+            }
+            let read = |name| fs::read_to_string(out.join(name)).unwrap();
+            let asked: Vec<String> = read("log").lines().map(str::to_owned).collect();
+            (report, persist::load_scan_cache_from(&cache_file), asked)
+        };
+        let one = run(1, "");
+        assert_eq!(one.0.entries.len(), 97);
+        assert_eq!(one.0.failed.len(), 3);
+        // The good modules wait until four children have started.
+        let four = run(4, "*) while [ $(wc -l < pids) -lt 4 ]; do sleep 0.01; done;;");
+        assert_eq!((&four.0, &four.1), (&one.0, &one.1));
+        // Only the crash and the bad answer are asked for again, not the hung module.
+        let times = |stem: &str| four.2.iter().filter(|n| *n == stem).count();
+        assert_eq!(["P00Good", "P07Bad", "P40Bad", "P41Bad"].map(times), [1, 2, 1, 2]);
+        assert_eq!(four.2.len(), 102);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Never more children at once than allowed, whatever the number of modules.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn children_are_bounded() {
+        let d = tmp_dir("bounded");
+        for i in 0..30 {
+            bundle(&d.join("vst3"), &format!("P{i:02}"), b"x");
+        }
+        let cmd = streaming(&d, "*) sleep 0.02;;", Duration::from_secs(30), 3);
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
+        assert_eq!(scan_report(&dirs, Some(&cmd), &d.join("cache.json")).entries.len(), 30);
+        let together = fs::read_to_string(d.join("together")).unwrap();
+        let most = together.lines().map(|l| l.parse::<usize>().unwrap()).max();
+        assert_eq!(most, Some(3));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A plugin that cannot start while another one does is found all the same.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_module_that_needs_to_be_alone_is_found() {
+        let d = tmp_dir("alone");
+        for stem in ["A", "B", "C", "D"] {
+            bundle(&d.join("vst3"), stem, b"x");
+        }
+        // A waits for company, then fails because of it.
+        let cases = r#"A) if [ $(grep -c '^A$' log) = 1 ]; then
+        while [ $(live) -lt 2 ]; do sleep 0.01; done; answer=null
+    elif [ $(live) -gt 1 ]; then answer=null; fi;;
+*) if [ $(grep -c '^A$' log) -lt 2 ]; then while ! grep -q '^A$' log; do sleep 0.01; done; sleep 0.1; fi;;"#;
+        let cmd = streaming(&d, cases, Duration::from_secs(30), 2);
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
+        let report = scan_report(&dirs, Some(&cmd), &d.join("cache.json"));
+        assert_eq!(report.status(), "Found 4 plugins");
+        assert_eq!(fs::read_to_string(d.join("log")).unwrap().lines().count(), 5);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn modules_that_may_share_files_are_one_family() {
+        for (path, name) in [
+            ("/home/a/.vst3/Acme/Comp.vst3", "acme"),
+            ("/home/a/.clap/ACME/Sub/Verb.clap", "acme"),
+            ("/usr/lib/clap/ZamEQ2.clap", "zameq2"),
+            ("/usr/lib/vst3/ZamEQ2.vst3", "zameq2"),
+            ("/home/a/.vst3/yabridge/Acme/Comp.vst3", "yabridge"),
+            ("/home/a/.clap/yabridge/Other.clap", "yabridge"),
+            ("/opt/tools/Some Synth.vst3", "tools"),
+            ("Loose.clap", "loose"),
+            ("", ""),
+        ] {
+            assert_eq!(family(path), name, "{path}");
+        }
+    }
+
+    /// Windows plugins share a Wine prefix, and a vendor's folder its licence files: one at a
+    /// time, while the others go on.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn one_family_is_never_probed_twice_at_once() {
+        let d = tmp_dir("family");
+        for i in 0..12 {
+            bundle(&d.join("vst3/yabridge"), &format!("Win{i:02}"), b"x");
+            bundle(&d.join("vst3/Acme"), &format!("Acme{i:02}"), b"x");
+            bundle(&d.join("vst3"), &format!("P{i:02}"), b"x");
+        }
+        let cases = r#"Win*) set -- live/Win*; echo $# >> family; sleep 0.02;;
+Acme*) set -- live/Acme*; echo $# >> family; sleep 0.02;;
+*) sleep 0.02;;"#;
+        let cmd = streaming(&d, cases, Duration::from_secs(30), 4);
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
+        assert_eq!(scan_report(&dirs, Some(&cmd), &d.join("cache.json")).entries.len(), 36);
+        let most = |file| {
+            let text = fs::read_to_string(d.join(file)).unwrap();
+            text.lines().map(|l| l.parse::<usize>().unwrap()).max()
+        };
+        assert_eq!(most("family"), Some(1));
+        assert!(most("together") > Some(2));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Of two modules past the deadline, the one at work gets the time its neighbour may have
+    /// taken from it. The one that does nothing is given up at once.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_module_slowed_by_others_gets_more_time() {
+        let d = tmp_dir("slowed");
+        for stem in ["Hang", "Slow"] {
+            bundle(&d.join("vst3"), stem, b"x");
+        }
+        let cases = r#"Hang) echo $$ > hang; exec sleep 1000;;
+Slow) while [ ! -s hang ]; do :; done; read -r pid < hang; while kill -0 $pid 2>/dev/null; do :; done
+    read -r now _ < /proc/uptime; end=$((${now%.*} + 2))
+    while [ ${now%.*} -lt $end ]; do read -r now _ < /proc/uptime; done;;"#;
+        let cmd = streaming(&d, cases, Duration::from_secs(6), 2);
+        let dirs = vec![d.join("vst3").to_string_lossy().into_owned()];
+        let report = scan_report(&dirs, Some(&cmd), &d.join("cache.json"));
+        let found: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(found, ["Slow"]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A command that cannot be started reports failure without loading code.
@@ -1195,6 +1605,7 @@ esac"#,
             program: d.join("no-such-program"),
             args: vec![],
             deadline: PROBE_DEADLINE,
+            children: 4,
         };
         assert!(probe_in_child(&cmd, &b.to_string_lossy()).is_err());
         let report = scan_report(&[d.to_string_lossy().into_owned()], Some(&cmd), &d.join("c.json"));

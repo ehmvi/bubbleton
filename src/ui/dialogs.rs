@@ -243,13 +243,11 @@ fn save_rack_dialog(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn save_rack(app: &mut App, strip: usize, dev: usize, clean: String) {
+    app.sync_states_of(strip, dev..dev + 1);
     let Some(chan) = app.chans.get_mut(strip) else { return };
     let Some(rack) = chan.s.plugins.get_mut(dev).filter(|p| p.is_rack()) else {
         return;
     };
-    if let Some(live) = chan.live.get(dev) {
-        crate::device::sync_states(std::slice::from_mut(rack), std::slice::from_ref(live));
-    }
     rack.name.clone_from(&clean);
     app.dirty = true;
     app.status = match crate::persist::save_rack(&clean, rack) {

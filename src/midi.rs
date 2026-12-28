@@ -120,6 +120,7 @@ impl Shared {
     /// Mapping thread: one message, as described on [`spawn`].
     fn handle(&self, engine: &EngineHandle, msg: [u8; 3], found: &mut Vec<Map>) {
         let [status, d1, d2] = msg;
+        let mut switched = false;
         if !self.map_mode.load(Ordering::Relaxed) && is_learnable(status, d2) {
             self.collect(status, d1, d2, found);
             if !found.is_empty() {
@@ -127,10 +128,17 @@ impl Shared {
                 for m in found.iter() {
                     eng.apply_map(m, status, d2);
                 }
+                switched = found.iter().any(|m| is_toggle(m.target));
             }
         }
         self.push_ui(msg);
-        crate::shell::request_repaint();
+        // The devices of a strip that is off are unloaded, and only the app's tick loads them. In the
+        // tray that comes once a second: a microphone switched on by a button cannot wait for it.
+        if switched {
+            crate::shell::wake();
+        } else {
+            crate::shell::request_repaint();
+        }
     }
 
     /// Copies out, in session order, the mappings the mapping thread applies for a message.
@@ -159,10 +167,10 @@ impl Shared {
 
 /// Starts the mapping thread, which runs until the last `Arc<Shared>` is dropped (for the
 /// app: until the process ends). For each message: when Map Mode is off and the message is a
-/// CC, a Note On with velocity > 0 or a Program Change, applies every matching mapping to the engine under its
-/// lock (`Engine::apply_map`); then, always, queues the message for the UI and calls
-/// `crate::shell::request_repaint()`. One `Shared` has one mapping thread: a second call does
-/// nothing.
+/// CC, a Note On with velocity > 0 or a Program Change, applies every matching mapping to the
+/// engine under its lock (`Engine::apply_map`); then, always, queues the message for the UI and
+/// asks for a frame, or wakes the app in the tray too if a switch was mapped. One `Shared` has
+/// one mapping thread: a second call does nothing.
 pub fn spawn(shared: Arc<Shared>, engine: EngineHandle) {
     match start(&shared, engine, PARK_TIMEOUT) {
         Some(Err(e)) => eprintln!("bubbleton: cannot start the MIDI thread: {e}"),

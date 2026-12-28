@@ -12,14 +12,14 @@ Route microphones, guitars, instruments, and apps in real time, chain your favou
 
 Requires **macOS 14.2** or newer.
 
-1. Download **`bubbleton-0.5.1-universal-macos.zip`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
+1. Download **`bubbleton-0.5.4-universal-macos.zip`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
 2. Unzip it and drag **Bubbleton.app** into **Applications**.
 3. Open Bubbleton. If macOS shows a warning (the app is not notarized), open **System Settings → Privacy & Security** and click **Open Anyway**.
 
 *Using Nix on Apple Silicon?* Run it straight away with:
 
 ```sh
-nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.1.tar.gz
+nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.4.tar.gz
 ```
 
 ### NixOS
@@ -29,14 +29,14 @@ Make sure PipeWire is enabled (`services.pipewire.enable = true;`).
 **Try it right away:**
 
 ```sh
-nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.1.tar.gz
+nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.4.tar.gz
 ```
 
 **Install in your flake configuration:**
 
 ```nix
 {
-  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.1.tar.gz";
+  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.4.tar.gz";
   inputs.bubbleton.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { nixpkgs, bubbleton, ... }: {
@@ -55,11 +55,11 @@ nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.1.tar.gz
 
 Requires **PipeWire with JACK support** (`pipewire-jack`) and glibc 2.35+.
 
-1. Download **`bubbleton-0.5.1-x86_64-linux.tar.gz`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
+1. Download **`bubbleton-0.5.4-x86_64-linux.tar.gz`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
 2. Extract it for your user:
 
 ```sh
-tar -xzf bubbleton-0.5.1-x86_64-linux.tar.gz -C ~/.local --strip-components=1
+tar -xzf bubbleton-0.5.4-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 ```
 
 3. Launch `bubbleton` (on Debian/Ubuntu, run `pw-jack bubbleton`).
@@ -75,7 +75,9 @@ tar -xzf bubbleton-0.5.1-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 - Sidechain from any track, group, return, or clean input.
 - On Linux, pick a running program under **Audio From** or **Audio To** to mix it or let it record a strip.
 - Undo and redo your last 100 changes, and copy, cut, and paste devices or tracks.
-- Turn off a track, rack, or plugin to unload it from RAM until you turn it back on.
+- Turn off a track, rack, or plugin and it uses no CPU. On Linux its plugins stay in RAM for
+  10 minutes, so that turning it back on is instant, and are then unloaded. On macOS they are
+  unloaded at once.
 - Map hardware MIDI controllers with `Ctrl+M`.
 - Switch between built-in dark and light themes, or drop in a custom `.json` theme or an Ableton Live `.ask` theme.
 
