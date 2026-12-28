@@ -290,13 +290,35 @@ fn latin1(s: &str) -> Vec<u8> {
     s.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect()
 }
 
+/// Loads the X11 libraries for the plugins of this process. Bubbleton itself speaks X11 without
+/// them here, but JUCE plugins open them by name and show an empty window when that fails. On
+/// NixOS only Bubbleton's own library path has them; once loaded, a plugin finds them by name.
+fn load_x11_libraries() {
+    for name in [
+        "libX11.so.6",
+        "libXext.so.6",
+        "libXcursor.so.1",
+        "libXi.so.6",
+        "libXrandr.so.2",
+    ] {
+        // SAFETY: system libraries, whose initialisers have no requirements. A missing one is
+        // no error: most plugins bring their own path to it.
+        if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+            // Kept for the whole process.
+            std::mem::forget(lib);
+        }
+    }
+}
+
 /// Opens the X connection ahead of the first editor, so that the window-manager atoms exist
-/// before any plugin library is loaded. Does nothing without a display. Plugin thread only.
+/// before any plugin library is loaded, and loads the X11 libraries plugins look for. Does
+/// nothing without a display. Plugin thread only.
 pub(super) fn warm_up() {
     if X11.with(|x| x.borrow().is_none())
         && let Ok(xs) = open()
     {
         X11.with(|x| *x.borrow_mut() = Some(xs));
+        load_x11_libraries();
     }
 }
 

@@ -283,22 +283,47 @@ fn a_reload_by_hand_leaves_the_automatic_restart() {
     play_until(&dev, 0.25);
 }
 
-/// Sends a signal to every plugin process. Returns how many there are.
-fn signal_plugins(signal: libc::c_int) -> usize {
+/// The process ids of all plugin processes.
+fn plugin_pids() -> Vec<libc::pid_t> {
     let me = std::process::id().to_string();
-    let mut told = 0;
+    let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
         // "pid (name) state parent ..."
         let parent = stat.rsplit(") ").next().and_then(|s| s.split(' ').nth(1));
         if parent == Some(me.as_str()) {
-            // SAFETY: a child of this test.
-            unsafe { libc::kill(name.parse().unwrap(), signal) };
-            told += 1;
+            pids.push(name.parse().unwrap());
         }
     }
-    told
+    pids
+}
+
+/// Sends a signal to every plugin process. Returns how many there are.
+fn signal_plugins(signal: libc::c_int) -> usize {
+    let pids = plugin_pids();
+    for &pid in &pids {
+        // SAFETY: a child of this test.
+        unsafe { libc::kill(pid, signal) };
+    }
+    pids.len()
+}
+
+/// JUCE plugins open libX11 by name, and their editor stays empty without it. In a packaged
+/// Bubbleton on NixOS they only find it when the process has it loaded already.
+/// Needs an X server on `$DISPLAY` (run under a private Xvfb) and the X11 libraries.
+#[test]
+#[ignore]
+fn a_plugin_process_has_the_x11_libraries() {
+    let Some(rig) = Rig::new("Hostile.clap") else { return };
+    let dev = rig.load("40");
+    play_until(&dev, 0.25);
+    let pids = plugin_pids();
+    assert!(!pids.is_empty());
+    for pid in pids {
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        assert!(maps.contains("/libX11.so.6"), "plugin process {pid} has no libX11");
+    }
 }
 
 /// A logout sends SIGTERM to all processes. The mixer must still get the plugins' last edits.

@@ -260,6 +260,8 @@ Shared state between threads:
       failing costs at most one start in 10 minutes. The time is only looked at when it fails.
     - A plugin whose main thread hangs keeps its sound. Calls to it wait 3 s once, then its last
       known state is used.
+    - A process loads the X11 libraries before its plugin. JUCE opens them by name, and on NixOS
+      only Bubbleton's own library path has them; without them the editor is an empty window.
     - Processes start through `posix_spawn`. `fork` would make the mixer's pages copy on write,
       and the audio thread would pay for it.
     - Not covered: damage outside the process (the X server, the GPU driver, files) and
