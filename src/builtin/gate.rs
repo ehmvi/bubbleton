@@ -123,6 +123,17 @@ impl AdaptiveGate {
         (profile.is_learned(), profile.tones.iter().map(|t| t.freq_hz).collect())
     }
 
+    /// Whether the detector heard anything the Trigger bar shows (over -90 dB) since
+    /// [`Self::take_meters`].
+    pub fn is_triggered(&self) -> bool {
+        self.peak.get() > 3.1e-5
+    }
+
+    /// Current gain and threshold, linear.
+    pub fn gain_and_threshold(&self) -> (f32, f32) {
+        (self.gain.get(), self.threshold.get())
+    }
+
     /// Detector peak since the last read, current gain and threshold, all linear.
     pub fn take_meters(&self) -> (f32, f32, f32) {
         (self.peak.swap(0.0), self.gain.get(), self.threshold.get())

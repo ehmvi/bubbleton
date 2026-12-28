@@ -76,6 +76,10 @@ pub(in crate::ui) fn windows(app: &mut App, ctx: &egui::Context) {
         .with_inner_size([1000., 600.])
         .with_min_inner_size([760., 440.])
         .with_resizable(true);
+    app.panel_ui
+        .eqs
+        .devices()
+        .for_each(|dev| app.rest_ui.shows_spectrum(&dev));
     let prefs = &mut app.sess.eq_analyzer;
     let before = *prefs;
     let mut edited = Vec::new();
@@ -143,7 +147,8 @@ impl Editor {
 
     /// Draw and handle one frame. Returns whether the user edited the settings.
     pub(super) fn frame(&mut self, ui: &mut Ui, eq: &Eq, prefs: &mut EqAnalyzer) -> bool {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        // Before the spectrum reads the sound, so that nothing after it goes unnoticed.
+        eq.measurements().take_peak_db();
         let now = ui.input(|i| i.time);
         let dt = self.last_frame.map_or(0., |last| (now - last) as f32);
         self.last_frame = Some(now);
@@ -189,6 +194,9 @@ impl Editor {
             .is_some_and(|(_, time)| now - *time >= STATUS_SECONDS || (*time != now && edited))
         {
             self.status = None;
+        }
+        if !self.analyzer.is_still() || self.status.is_some() || self.dialog.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
         // The device sanitises the edit; only a change that survives it is a step.
         self.shown = Some(settings.bands.len());

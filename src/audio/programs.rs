@@ -215,6 +215,12 @@ impl Programs {
             .is_some_and(|w| w.update(devices, &mut self.view, status))
     }
 
+    /// True once [`Programs::update`] has something to take. `None` without a worker.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn watch(&self) -> Option<impl Fn() -> bool + Send + 'static> {
+        self.worker.as_ref().map(worker::Worker::watch)
+    }
+
     /// Move all streams in the row, or put them back if already selected.
     pub fn toggle(&self, row: &Row, win: u64, strip: &str) {
         #[cfg(target_os = "linux")]

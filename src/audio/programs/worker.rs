@@ -115,6 +115,10 @@ impl Worker {
         }
         false
     }
+    pub fn watch(&self) -> impl Fn() -> bool + Send + 'static {
+        let (view, status) = (self.view.clone(), self.status.clone());
+        move || !status.is_empty() || view.try_lock().is_some_and(|slot| slot.is_some())
+    }
     pub fn toggle(&self, row: &Row, win: u64, strip: &str) {
         let _ = self.tx.send(Command::Toggle(Request {
             key: row.key.clone(),

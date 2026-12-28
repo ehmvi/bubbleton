@@ -33,6 +33,7 @@ pub mod ops;
 pub mod panels;
 mod perfmon;
 pub mod prefs;
+pub mod rest;
 mod spares;
 mod standby;
 pub mod strip;
@@ -240,6 +241,7 @@ pub struct App {
     pub bubbles: bubble::State,
     pub dev_ui: devices::State,
     pub panel_ui: panels::State,
+    pub rest_ui: rest::State,
     pub browser_ui: browser::State,
     pub prefs_ui: prefs::State,
     pub dialog_ui: dialogs::State,
@@ -286,6 +288,7 @@ impl App {
             bubbles: Default::default(),
             dev_ui: Default::default(),
             panel_ui: Default::default(),
+            rest_ui: Default::default(),
             browser_ui: Default::default(),
             prefs_ui: Default::default(),
             dialog_ui: Default::default(),

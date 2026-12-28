@@ -252,6 +252,16 @@ pub fn lufs_text(l: f32) -> String {
     }
 }
 
+/// What [`lufs_text`] shows, as a number: `None` for "-inf".
+pub(super) fn lufs_tenths(l: f32) -> Option<i32> {
+    (l.is_finite() && l > DB_OFF).then(|| (l * 10.0).round() as i32)
+}
+
+/// Whether a peak shows on the meter at all.
+pub(super) fn meter_shows(peak: f32) -> bool {
+    db_peak(peak) > DB_OFF
+}
+
 /// Channel label (audio-devices 2.8): "None", "{i+1}", "{2p+1}/{2p+2}".
 pub fn ch_label(c: Input) -> String {
     match c {
@@ -285,10 +295,10 @@ pub fn frac_db(frac: f32) -> f32 {
 /// `(fill_top, knee)` where the neutral colour runs from `max(fill_top, knee)` to `fb` and amber from
 /// `fill_top` to `knee` when the level is above -6 dB.
 pub fn meter_fill(peak: f32, top: f32, fb: f32) -> Option<(f32, f32)> {
-    let db = db_peak(peak);
-    if db <= DB_OFF {
+    if !meter_shows(peak) {
         return None;
     }
+    let db = db_peak(peak);
     let h = fb - top;
     let p = fader_pos(db).clamp(0.0, 1.0);
     Some((fb - p * h, fb - 0.735 * h))

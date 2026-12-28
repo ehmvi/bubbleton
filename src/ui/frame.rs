@@ -110,6 +110,8 @@ pub fn frame(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
+    app.observe(ui);
+
     if app.loading {
         loading_overlay(ui);
         super::style::draw_scanlines(ui.ctx());

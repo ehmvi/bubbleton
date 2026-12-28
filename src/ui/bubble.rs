@@ -241,9 +241,22 @@ fn shares(app: &App) -> Vec<f32> {
     v
 }
 
+impl State {
+    /// The colours mixed into the Main have faded out. A bubble that moves asks for its frames.
+    pub fn settled(&self) -> bool {
+        self.shares.values().all(|share| *share == 0.0)
+    }
+
+    #[cfg(test)]
+    pub fn share(&self, id: u32) -> f32 {
+        self.shares.get(&id).copied().unwrap_or(0.0)
+    }
+}
+
 /// Before the first strip of a frame: who plays into the Main, and how much.
 pub fn begin(app: &mut App, ui: &egui::Ui) {
-    let follow = 1.0 - (-6.0 * ui.input(|inp| inp.unstable_dt)).exp();
+    // Capped as in `Bubble::step`: the first frame after a rest starts the fade, not ends it.
+    let follow = 1.0 - (-6.0 * ui.input(|inp| inp.unstable_dt).min(0.05)).exp();
     let old = std::mem::take(&mut app.bubbles.shares);
     app.bubbles.shares = shares(app)
         .into_iter()

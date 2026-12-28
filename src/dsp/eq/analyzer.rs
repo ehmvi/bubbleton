@@ -3,6 +3,11 @@ use crate::{dsp::tuner::MonoRing, util::AtomicF32};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::sync::Arc;
 
+/// The lowest linear level of the spectrum, -140 dB.
+const FLOOR: f32 = 1e-7;
+/// Samples up to this level stay under [`FLOOR`]: a bin reads at most twice the highest sample.
+const UNSEEN: f32 = 5e-8;
+
 /// Single audio writer, independent readers for the tile and editor.
 pub struct Measurements {
     ring: MonoRing,
@@ -43,7 +48,13 @@ impl Measurements {
 
     /// Dynamic gain in dB for each band index. Unused entries are zero.
     pub fn live_gains(&self) -> [f32; MAX_BANDS] {
-        std::array::from_fn(|i| self.live[i].get())
+        // They creep towards their target: in steps too small to see, the display comes to rest.
+        std::array::from_fn(|i| (self.live[i].get() * 256.).round() / 256.)
+    }
+
+    /// Whether anything the spectrum can show played since [`Self::take_peak_db`].
+    pub fn is_audible(&self) -> bool {
+        self.peak.get() > UNSEEN
     }
 
     /// Highest absolute output sample across both channels since the last read.
@@ -75,6 +86,9 @@ pub struct Analyzer {
     scratch: Vec<Complex32>,
     shown: Vec<f32>,
     peaks: Vec<f32>,
+    /// Frames the ring had taken at the last update.
+    frames: u64,
+    still: bool,
 }
 
 impl Default for Analyzer {
@@ -91,11 +105,19 @@ impl Default for Analyzer {
             scratch: Vec::new(),
             shown: Vec::new(),
             peaks: Vec::new(),
+            frames: 0,
+            still: false,
         }
     }
 }
 
 impl Analyzer {
+    /// The next update shows the same unless something plays: every column has come down to its
+    /// level, and that level no longer changes.
+    pub fn is_still(&self) -> bool {
+        self.still
+    }
+
     /// Held levels in dB, empty when Freeze is off.
     pub fn peaks(&self) -> &[f32] {
         &self.peaks
@@ -119,9 +141,14 @@ impl Analyzer {
         if !self.freeze || self.peaks.len() != hz.len() {
             self.peaks.clear();
         }
+        // Read first: what comes in from here on is new to the next update.
+        let frames = meters.ring.total_frames();
+        let halted = std::mem::replace(&mut self.frames, frames) == frames;
         if !meters.copy_latest(&mut self.input) {
+            self.still = true;
             return &[];
         }
+        self.still = halted || self.input.iter().all(|x| x.abs() <= UNSEEN);
         for ((v, x), w) in self.bins.iter_mut().zip(&self.input).zip(&self.window) {
             *v = Complex32::from(x * w);
         }
@@ -140,8 +167,10 @@ impl Analyzer {
                 .unwrap_or_default()
                 .iter()
                 .fold(0f32, |p, x| p.max(x.norm()));
-            let level = 20. * (max * 4. / n as f32).max(1e-7).log10() + self.tilt * (f.max(1.) as f32 / 1000.).log2();
-            self.shown[i] = level.max(self.shown[i] - fall);
+            let level = 20. * (max * 4. / n as f32).max(FLOOR).log10() + self.tilt * (f.max(1.) as f32 / 1000.).log2();
+            let last = self.shown[i];
+            self.shown[i] = level.max(last - fall);
+            self.still &= last == level;
         }
         if self.freeze {
             self.peaks.resize(hz.len(), f32::NEG_INFINITY);
@@ -157,6 +186,41 @@ impl Analyzer {
 mod tests {
     use super::*;
     use crate::dsp::eq::{Prepared, Settings};
+
+    #[test]
+    fn still_means_the_next_update_shows_the_same() {
+        let m = Measurements::default();
+        let e = Engine::new(Prepared::new(Settings::default(), 48000.));
+        let hz: Vec<f64> = (1..100).map(|i| 200. * i as f64).collect();
+        let mut a = Analyzer {
+            resolution: 0,
+            ..Analyzer::default()
+        };
+        let wave: Vec<_> = (0..4096).map(|i| 0.5 * (i as f32 * 0.2).sin()).collect();
+        m.publish(&e, &wave, &wave);
+        a.update(&m, 48000., &hz, 0.03);
+        assert!(!a.is_still());
+        // The wave leaves the window block by block, then the columns fall.
+        let mut still = 0;
+        for _ in 0..1000 {
+            m.publish(&e, &[0.; 256], &[0.; 256]);
+            let before = a.shown.clone();
+            let was = a.is_still();
+            a.update(&m, 48000., &hz, 0.03);
+            assert!(!was || a.shown == before);
+            still += usize::from(a.is_still());
+        }
+        assert!(still > 500, "{still}");
+        // The highest sample that does not count is indeed not seen.
+        m.take_peak_db();
+        let hidden: Vec<_> = wave.iter().map(|x| x * 2. * UNSEEN).collect();
+        let before = a.shown.clone();
+        m.publish(&e, &hidden, &hidden);
+        assert!(!m.is_audible());
+        assert_eq!(a.update(&m, 48000., &hz, 0.03), before);
+        m.publish(&e, &[1e-6], &[0.]);
+        assert!(m.is_audible());
+    }
 
     #[test]
     fn fft_calibration_decay_and_hold() {

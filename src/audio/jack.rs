@@ -912,6 +912,21 @@ impl Backend {
         true
     }
 
+    /// True once [`Self::restart_wanted`], [`Self::follow_block`] or [`Self::devices_changed`]
+    /// has something to tell. For another thread; it takes nothing.
+    pub fn watch(&self) -> impl Fn() -> bool + Send + 'static {
+        let (st, block) = (self.st.clone(), self.info.block);
+        move || {
+            let now = st.frames.load(Ordering::Relaxed) as usize;
+            st.restart.load(Ordering::Relaxed) || st.changed.load(Ordering::Relaxed) || (now != 0 && now != block)
+        }
+    }
+
+    /// Ports of removed devices wait for the callback to leave them ([`Self::collect_program_ports`]).
+    pub fn ports_retiring(&self) -> bool {
+        !self.graveyard.is_empty()
+    }
+
     /// Changes the buffer size on the running connection. Devices and the engine then have to be
     /// prepared for the new [`Backend::max_block`]. False when that takes a restart: for the
     /// server's own size (0), or a server that does not run the size within a tenth of a second.

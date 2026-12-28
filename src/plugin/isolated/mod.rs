@@ -541,11 +541,15 @@ impl Shared {
             // Not every plugin tells of what was changed in its window.
             self.set_edited();
         }
-        let latency = (process.map.latency.load(Relaxed) as usize).min(MAX_LATENCY);
+        let latency = published_latency(process);
         self.sidechain
             .store(process.map.has_sidechain.load(Relaxed) != 0, Relaxed);
         self.latency.swap(latency, Relaxed) != latency
     }
+}
+
+fn published_latency(process: &Process) -> usize {
+    (process.map.latency.load(Relaxed) as usize).min(MAX_LATENCY)
 }
 
 /// Some device's health changed since [`poll`] last looked.
@@ -580,6 +584,19 @@ pub fn poll() -> bool {
         true
     });
     CHANGED.swap(false, AcqRel)
+}
+
+/// Whether [`poll`] has something to pass on, except an edit, which only waits for the next
+/// save. Takes nothing. A plugin that owes an answer always counts: only [`poll`] may read it.
+pub fn has_news() -> bool {
+    CHANGED.load(Acquire)
+        || DEVICES.lock().iter().filter_map(Weak::upgrade).any(|d| {
+            d.mute.load(Relaxed)
+                || d.current().is_some_and(|p| {
+                    d.latency.load(Relaxed) != published_latency(&p)
+                        || d.editor_open.load(Relaxed) != (p.map.editor_open.load(Relaxed) != 0)
+                })
+        })
 }
 
 /// Hides or shows the editor windows of every plugin with the mixer's window.

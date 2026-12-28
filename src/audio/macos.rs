@@ -130,6 +130,11 @@ impl Wait {
         self.0.set(Instant::now());
         cpal::default_host().devices().is_ok() && !devices(false).is_empty()
     }
+
+    /// Time until [`Self::ready`] looks again.
+    pub fn next_poll(&self) -> Duration {
+        Duration::from_secs(1).saturating_sub(self.0.get().elapsed())
+    }
 }
 
 /// CoreMIDI sources listed by the names shown in Audio MIDI Setup.
@@ -387,6 +392,27 @@ impl Backend {
         self.last_poll.set(Instant::now());
         self.info.in_ch == 0 && named(&self.main_in, true).is_some()
             || self.requested_out != self.info.out_name && named(&self.requested_out, false).is_some()
+    }
+
+    /// True once an audio unit asks for a restart. For another thread. The other changes are
+    /// polled once a second by the calls themselves.
+    pub fn watch(&self) -> impl Fn() -> bool + Send + 'static {
+        let restart = self.restart.clone();
+        move || restart.load(Ordering::Relaxed)
+    }
+
+    /// Time until [`Self::restart_wanted`] or [`Self::midi_changed`] looks again.
+    pub fn next_poll(&self) -> Duration {
+        let mut last = self.last_poll.get();
+        if !self.wanted_midi.is_empty() {
+            last = last.min(self.midi_poll.get());
+        }
+        Duration::from_secs(1).saturating_sub(last.elapsed())
+    }
+
+    /// No ports are kept for the callback here.
+    pub fn ports_retiring(&self) -> bool {
+        false
     }
 
     /// A ticked controller was plugged in or unplugged since `set_midi_inputs`, which the caller

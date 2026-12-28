@@ -4074,6 +4074,39 @@ mod tests {
         }
     }
 
+    /// A strip comes in over exact zeros too, which are not mixed: the first sound after them is
+    /// whole. Until then it leaves no trace in a sum, not even the zeros of a silent strip.
+    #[test]
+    fn a_silent_strip_waits_and_comes_in_unheard() {
+        const NEG: u32 = 0x8000_0000;
+        let d = dev(Bits(Default::default()));
+        let bits = || {
+            let bits = &d.imp.as_any().downcast_ref::<Bits>().unwrap().0;
+            [0, 1].map(|c| bits[c].load(Ordering::Relaxed))
+        };
+        let mut group = cfg(1, Kind::Group);
+        group.slots = vec![Slot::Dev(d.clone())];
+        let (mut a, mut b) = (track(2), track(3));
+        (a.input, b.input) = (Input::Mono(0), Input::Mono(1));
+        (a.parent, b.parent) = (1, 1);
+        b.ready = false;
+        let mut cfgs = vec![group, a, b, master(4)];
+        let mut e = engine(copies(&cfgs), 64);
+        for input in [0.0, 0.5] {
+            steady(&mut e, &[-0.0, input], 2);
+            assert_eq!(bits(), [NEG; 2], "a waiting strip with input {input}");
+        }
+        cfgs[2].ready = true;
+        assert!(e.sync(&cfgs));
+        // 20 ms unheard, two blocks and the fade of 10 ms.
+        for _ in 0..30 {
+            steady(&mut e, &[-0.0, 0.0], 2);
+        }
+        assert_eq!(bits(), [0; 2], "its zeros count now");
+        assert!(!e.b.strips[2].has_signal);
+        assert_eq!(run(&mut e, &[-0.0, 0.5], 2, 64, &[])[0], [0.5; 64]);
+    }
+
     /// Not even where nothing had to wait for the load: the engine was empty, as after a restart
     /// of the audio, or the plugins came before the strip that was switched on ran a block.
     #[test]
@@ -4144,6 +4177,18 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(run(&mut e, &[0.0, 0.0], 2, 64, &[])[0], [0.0; 64]);
         }
+    }
+
+    /// A strip switched off before its first block may still play that block: its devices stay.
+    #[test]
+    fn a_strip_that_did_not_play_yet_may_still_fade_out() {
+        let h = EngineHandle::new();
+        let mut cfgs = vec![track(1), master(2)];
+        h.rebuild(copies(&cfgs), SR, 64);
+        assert!(h.fades_out(1, None, false));
+        cfgs[0].active = false;
+        assert!(h.sync(&cfgs));
+        assert!(!h.fades_out(1, None, false));
     }
 
     /// In another mixer a strip named as whole has no gap, and a new level is reached from the old
@@ -4300,18 +4345,6 @@ mod tests {
         assert!(before[0][0] > 0.2);
         e.replace(Engine::build(next, SR, 64), &[(1, 1), (2, 2)]);
         assert_eq!(run(&mut e, &[0.25, 0.25], 2, 64, &[]), before);
-    }
-
-    /// A strip switched off before its first block may still play that block: its devices stay.
-    #[test]
-    fn a_strip_that_did_not_play_yet_may_still_fade_out() {
-        let h = EngineHandle::new();
-        let mut cfgs = vec![track(1), master(2)];
-        h.rebuild(copies(&cfgs), SR, 64);
-        assert!(h.fades_out(1, None, false));
-        cfgs[0].active = false;
-        assert!(h.sync(&cfgs));
-        assert!(!h.fades_out(1, None, false));
     }
 
     /// A rack chain that was off for want of its devices comes in with a ramp once it has them.

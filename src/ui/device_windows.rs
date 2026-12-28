@@ -48,6 +48,11 @@ impl<T: Default> Windows<T> {
         self.0.is_empty()
     }
 
+    /// The devices whose windows are open.
+    pub fn devices(&self) -> impl Iterator<Item = DeviceRef> {
+        self.0.iter().filter_map(|(dev, _)| dev.upgrade())
+    }
+
     /// Raise the existing window or queue a new one.
     pub fn open(&mut self, ctx: &Context, dev: &DeviceRef) {
         let device = Arc::downgrade(dev);

@@ -10,7 +10,7 @@ use eframe::egui;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg_attr(target_os = "macos", path = "login_item.rs")]
@@ -36,7 +36,8 @@ static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 /// Wake-up of the hidden loop: a "something happened" flag and its condition variable.
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-/// Repaint interval while the window is shown (spec: 33 ms, about 30 fps).
+/// Repaint interval while the window is shown (spec: 33 ms, about 30 fps). While it rests, a
+/// [`Rest`] gives the interval, and the helper thread looks this often.
 const FRAME: Duration = Duration::from_millis(33);
 /// Pointer motion and animated panels can request repaints faster than the idle timer.
 const MIN_FRAME: Duration = Duration::from_micros(16_600);
@@ -114,8 +115,94 @@ pub trait Hosted {
     fn loading(&self) -> bool {
         false
     }
+    /// After a frame: how long its picture stands, or `None` to draw at the regular rate.
+    fn rest(&mut self) -> Option<Rest> {
+        None
+    }
     /// Final cleanup, also called from the native Quit action on macOS.
     fn shutdown(&mut self) {}
+}
+
+/// The picture stands: no frame is needed for `wait`, unless `stirred` turns true.
+pub struct Rest {
+    pub wait: Duration,
+    /// Called on a helper thread as often as the regular frames would come.
+    pub stirred: Box<dyn Fn() -> bool + Send>,
+}
+
+/// The helper thread of a window that looks out for the end of its rest. It starts with the
+/// first rest and ends with the window; between rests it sleeps.
+#[derive(Default)]
+struct Lookout {
+    shared: Arc<(Mutex<Watch>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+enum Watch {
+    #[default]
+    Idle,
+    For(Box<dyn Fn() -> bool + Send>),
+    End,
+}
+
+impl Lookout {
+    /// Replaces the watch. False if nobody can keep it, so the window must not rest.
+    fn set(&mut self, watch: Watch, wake: fn()) -> bool {
+        if self.thread.is_none() && matches!(watch, Watch::For(_)) {
+            let shared = self.shared.clone();
+            self.thread = std::thread::Builder::new()
+                .name("ui rest".into())
+                .spawn(move || look_out(&shared, wake))
+                .ok();
+        }
+        let (lock, cv) = &*self.shared;
+        let mut now = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // While it watches it looks again by itself, at its own pace.
+        let notify = !matches!(*now, Watch::For(_)) || matches!(watch, Watch::End);
+        let old = std::mem::replace(&mut *now, watch);
+        drop(now);
+        drop(old);
+        if notify {
+            cv.notify_one();
+        }
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for Lookout {
+    fn drop(&mut self) {
+        self.set(Watch::End, || {});
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn look_out((lock, cv): &(Mutex<Watch>, Condvar), wake: fn()) {
+    let mut watch = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        watch = match &*watch {
+            Watch::End => return,
+            Watch::Idle => cv.wait(watch).unwrap_or_else(|e| e.into_inner()),
+            // A signal handler can only set `QUIT`, not wake the window.
+            Watch::For(stirred) if QUIT.load(Ordering::SeqCst) || stirred() => {
+                *watch = Watch::Idle;
+                // Not under the lock: the window may be setting its next watch.
+                drop(watch);
+                wake();
+                lock.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            Watch::For(_) => cv.wait_timeout(watch, FRAME).unwrap_or_else(|e| e.into_inner()).0,
+        };
+    }
+}
+
+/// One frame, soon. `request_repaint` would draw two.
+fn repaint_once() {
+    if let Some(ctx) = &*CTX.lock().unwrap_or_else(|e| e.into_inner()) {
+        ctx.request_repaint_after(Duration::from_millis(1));
+    }
 }
 
 struct Mixer {
@@ -135,6 +222,9 @@ impl Hosted for Mixer {
     }
     fn loading(&self) -> bool {
         self.app.loading
+    }
+    fn rest(&mut self) -> Option<Rest> {
+        self.app.rest()
     }
     fn shutdown(&mut self) {
         // The native exit hook and the outer panic guard may both run.
@@ -252,6 +342,11 @@ struct Window<S: Hosted> {
     hidden: bool,
     minimize_next: bool,
     last_frame: Instant,
+    /// The last pass drew a frame, not only `logic`.
+    drawn: bool,
+    /// Time from `last_frame` to the frame after it, unless something asks for one sooner.
+    wait: Duration,
+    lookout: Lookout,
 }
 
 impl<S: Hosted> Window<S> {
@@ -301,11 +396,19 @@ impl<S: Hosted> eframe::App for Window<S> {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // eframe runs only `logic` while the compositor withholds frames (occluded window on
-        // Wayland); keep the application ticking then.
-        if !self.quitting && !self.hidden && self.last_frame.elapsed() > 4 * FRAME {
+        // Wayland); keep the application ticking then, at the regular rate even after a rest.
+        let drawn = std::mem::take(&mut self.drawn);
+        let unseen = !drawn || self.last_frame.elapsed() > self.wait + 3 * FRAME;
+        if !self.quitting && !self.hidden && unseen {
             self.state.borrow_mut().tick();
         }
-        ctx.request_repaint_after(tick_interval(self.hidden, self.state.borrow().loading()));
+        // The frame that follows a `logic`, if one does, asks for the next one itself.
+        let next = if self.hidden || unseen {
+            tick_interval(self.hidden, self.state.borrow().loading())
+        } else {
+            Duration::from_secs(1)
+        };
+        ctx.request_repaint_after(next);
     }
 
     #[cfg(target_os = "macos")]
@@ -324,7 +427,18 @@ impl<S: Hosted> eframe::App for Window<S> {
             std::thread::sleep(wait);
         }
         self.last_frame = Instant::now();
-        self.state.borrow_mut().frame(ui);
+        let mut state = self.state.borrow_mut();
+        state.frame(ui);
+        self.drawn = true;
+        self.wait = tick_interval(false, state.loading());
+        let (watch, wait) = match state.rest() {
+            Some(r) => (Watch::For(r.stirred), r.wait),
+            None => (Watch::Idle, self.wait),
+        };
+        if self.lookout.set(watch, repaint_once) {
+            self.wait = wait;
+        }
+        ui.ctx().request_repaint_after(self.wait);
     }
 }
 
@@ -363,6 +477,9 @@ pub fn run_loop<S: Hosted + 'static>(state: Rc<RefCell<S>>, cfg: LoopCfg) -> Res
                         hidden: false,
                         minimize_next: start_min,
                         last_frame: Instant::now(),
+                        drawn: true,
+                        wait: FRAME,
+                        lookout: Lookout::default(),
                     }))
                 }),
             );
@@ -538,6 +655,65 @@ mod tests {
         for hidden in [false, true] {
             assert_eq!(tick_interval(hidden, true), Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn the_lookout_wakes_once_per_rest_and_ends_with_the_window() {
+        use std::sync::atomic::AtomicUsize;
+        static WOKEN: AtomicUsize = AtomicUsize::new(0);
+        fn wake() {
+            WOKEN.fetch_add(1, Ordering::SeqCst);
+        }
+        let until = |done: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !done() && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(done());
+        };
+        let sound = Arc::new(AtomicBool::new(false));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let watch = || {
+            let (sound, looks) = (sound.clone(), looks.clone());
+            Watch::For(Box::new(move || {
+                looks.fetch_add(1, Ordering::SeqCst);
+                sound.load(Ordering::SeqCst)
+            }))
+        };
+        let mut l = Lookout::default();
+        assert!(
+            !l.set(Watch::Idle, wake) && l.thread.is_none(),
+            "no thread before the first rest"
+        );
+        for n in 1..=2 {
+            sound.store(false, Ordering::SeqCst);
+            let before = looks.load(Ordering::SeqCst);
+            assert!(l.set(watch(), wake));
+            until(&|| looks.load(Ordering::SeqCst) > before + 2);
+            assert_eq!(WOKEN.load(Ordering::SeqCst), n - 1);
+            sound.store(true, Ordering::SeqCst);
+            until(&|| WOKEN.load(Ordering::SeqCst) == n);
+            // Woken: it looks no more until the window rests again.
+            let after = looks.load(Ordering::SeqCst);
+            std::thread::sleep(3 * FRAME);
+            assert_eq!((looks.load(Ordering::SeqCst), WOKEN.load(Ordering::SeqCst)), (after, n));
+        }
+        // The window closes in the middle of a rest: the thread is gone, with all it held.
+        sound.store(false, Ordering::SeqCst);
+        l.set(watch(), wake);
+        drop(l);
+        assert_eq!(Arc::strong_count(&sound), 1);
+    }
+
+    #[test]
+    fn a_failed_look_ends_all_resting() {
+        let mut l = Lookout::default();
+        l.set(Watch::For(Box::new(|| panic!("expected by this test"))), || {});
+        let t = Instant::now();
+        while !l.thread.as_ref().is_some_and(|t| t.is_finished()) && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!l.set(Watch::For(Box::new(|| false)), || {}));
     }
 
     #[test]

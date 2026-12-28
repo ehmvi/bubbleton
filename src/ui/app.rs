@@ -205,6 +205,60 @@ pub struct State {
     pub(super) retired: Vec<u32>,
 }
 
+impl State {
+    /// Work here that only the regular tick finishes.
+    pub(super) fn tick_waits(&self) -> bool {
+        // No `..`: see `App::tick_waits`.
+        let State {
+            history,
+            // `App::loading` and `App::scanning` are set while there is one.
+            pending: _,
+            // Its worker wakes the window. A time that is up can wait for the heartbeat.
+            standby: _,
+            // `App::need_sync` is set while there is one.
+            fading: _,
+            loader: _,
+            spares: _,
+            scan: _,
+            // It wakes the window, or `App::next_poll` times it.
+            wait: _,
+            // `App::save_waits` looks at them.
+            unsaved: _,
+            autosave: _,
+            // The slow frame at rest is soon enough to take states and to start a read.
+            #[cfg(target_os = "linux")]
+                reading: _,
+            #[cfg(target_os = "linux")]
+                last_read: _,
+            // `App::watch` looks at the worker.
+            programs: _,
+            // Tried again after `SAVE_RETRY`, far longer than a rest.
+            save_error: _,
+            clipboard: _,
+            ticks: _,
+            epoch: _,
+            extra: _,
+            ctx: _,
+            #[cfg(target_os = "linux")]
+                trouble: _,
+            #[cfg(target_os = "linux")]
+                buffer: _,
+            session_path: _,
+            notice: _,
+            retired: _,
+            waiting: _,
+            #[cfg(target_os = "linux")]
+                mains: _,
+            #[cfg(target_os = "linux")]
+                retried: _,
+            // Only the next start of audio asks for it.
+            #[cfg(target_os = "linux")]
+                missing: _,
+        } = self;
+        history.pending
+    }
+}
+
 /// What to say when `now` samples run instead of the `chosen` ones.
 #[cfg(target_os = "linux")]
 fn buffer_note(chosen: usize, now: usize) -> Option<String> {
@@ -804,6 +858,18 @@ impl App {
         }
     }
 
+    /// Time until the tick next looks for something nobody tells it about: on macOS a missing
+    /// playback device, and the devices that came or went.
+    pub(super) fn next_poll(&self) -> Option<Duration> {
+        #[cfg(target_os = "macos")]
+        return match &self.audio {
+            None => self.core.wait.as_ref().map(crate::audio::Wait::next_poll),
+            Some(b) => Some(b.next_poll()),
+        };
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     /// Starts to read the plugin states for a save that is due, when a plugin reported an edit or
     /// they were not read for long. Those that reported one come first.
     #[cfg(target_os = "linux")]
@@ -1398,6 +1464,13 @@ impl App {
     /// The mixer has changes the session file does not have yet.
     pub fn unsaved(&self) -> bool {
         self.dirty || self.core.unsaved
+    }
+
+    /// The tick has a save to start or to end soon. Not while the disk fails or takes long: the
+    /// window need not draw at full speed until that is over.
+    pub(super) fn save_waits(&self) -> bool {
+        let writing = self.core.autosave.is_some();
+        self.dirty || self.core.save_error.is_none() && (writing || self.core.unsaved)
     }
 
     /// Saves the session and returns once it is on the disk or could not be written. `force`
@@ -3306,8 +3379,10 @@ mod tests {
         let write = held_autosave(&mut app);
         app.tick();
         assert_eq!(app.status, "");
+        assert!(app.save_waits(), "the window rests during a save");
         app.core.autosave.as_mut().unwrap().started = ago(11);
         app.tick();
+        assert!(!app.save_waits(), "a hung disk keeps the window drawing");
         assert_eq!(app.status, "The session is not saved yet: the disk is taking long.");
         // Once, and not over what the status says meanwhile.
         app.status = "Other".into();
@@ -3951,6 +4026,7 @@ mod tests {
         app.tick();
         finish_autosave(&mut app);
         assert!(app.status.starts_with(told) && app.unsaved());
+        assert!(!app.save_waits(), "a broken disk keeps the window drawing");
 
         std::fs::remove_dir(&block).unwrap();
         app.last_save = ago(11);
@@ -4840,6 +4916,68 @@ mod tests {
         // Loaded or not by now.
         assert!([&current, "0a0b0c"].contains(&s.strips[1].plugins[0].state.as_str()));
         assert_eq!(s.strips[1].plugins[1].state, "0d0e0f");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As when the audio server goes away. The wait for it is held back, so that it never looks
+    /// for a real one.
+    #[cfg(target_os = "linux")]
+    fn lose_server(app: &mut App) {
+        app.core.retried = Some(Instant::now() + Duration::from_secs(3600));
+        app.stop_audio();
+        app.audio_failed(crate::audio::NO_SERVER.into());
+        assert!(app.core.wait.is_some());
+    }
+
+    /// The server goes away while plugins load: the load goes on, a strip still never plays
+    /// without its plugins, and the wait for the server goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_lost_during_a_load_leaves_the_load_alone() {
+        use crate::device::slow;
+        let mut app = default_app();
+        let hold = slow::hold("lost-late");
+        app.apply_preset(
+            "P",
+            two_tracks([vec![slow_plugin("lost-quick")], vec![slow_plugin("lost-late")]]),
+        );
+        tick_until(&mut app, |a| slow::started("lost-late") && a.chans[0].live.len() == 1);
+        let one = play(&app).1;
+        lose_server(&mut app);
+        app.tick();
+        assert!(app.loading && app.core.wait.is_some());
+        assert!((play(&app).1 - one).abs() < 1e-3, "only the loaded strip plays");
+        drop(hold);
+        tick_until(&mut app, |a| !a.loading);
+        assert!(app.core.wait.is_some(), "the load ended the wait for the server");
+        assert!(play(&app).1 > 1.8 * one);
+    }
+
+    /// Quitting while plugins load, an autosave is being written and the server is away.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quitting_in_the_middle_of_everything_keeps_the_newest_session() {
+        use crate::device::slow;
+        let (mut app, dir) = temp_app("quit-all");
+        let mut late = slow_plugin("quit-all");
+        late.state = "0d0e0f".into();
+        let hold = slow::hold("quit-all");
+        app.apply_preset("P", two_tracks([vec![], vec![late]]));
+        tick_until(&mut app, |_| slow::started("quit-all"));
+        app.chans[0].s.name = "Old".into();
+        let write = held_autosave(&mut app);
+        lose_server(&mut app);
+        app.chans[0].s.name = "New".into();
+        app.touch();
+        app.tick();
+        assert!(app.loading && app.core.autosave.is_some() && app.core.wait.is_some());
+        write.send(()).unwrap();
+        app.shutdown();
+        drop(hold);
+        assert!(app.core.autosave.is_none() && app.core.wait.is_none() && !app.unsaved());
+        let (s, _) = persist::load_session_from(&dir.join("session.json"));
+        assert_eq!(s.strips[0].name, "New");
+        assert_eq!(s.strips[1].plugins[0].state, "0d0e0f");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
