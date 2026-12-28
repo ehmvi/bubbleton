@@ -225,6 +225,16 @@ impl EngineHandle {
         sounds && chain.is_none_or(chain_sounds)
     }
 
+    /// Whether the rack in `slot` of a strip that plays is on here, and whether that chain of it is.
+    pub fn chain_on(&self, id: u32, slot: usize, chain: usize) -> Option<(bool, bool)> {
+        let engine = self.engine.lock();
+        let s = engine.b.strips.iter().find(|s| s.id == id && s.playing)?;
+        match s.slots.get(slot)? {
+            RtSlot::Rack { enabled, chains } => Some((*enabled, chains.get(chain)?.active)),
+            RtSlot::Dev(_) => None,
+        }
+    }
+
     /// Parameter sync. Returns false if the strip list does not match the installed one
     /// (different length, ids or slot shapes); the caller then does a rebuild.
     pub fn sync(&self, cfgs: &[StripCfg]) -> bool {
@@ -765,8 +775,9 @@ impl RtStrip {
         // Slot indices shift when devices are added or moved, so a rack's ramp state goes to
         // the rack that shares a device with it, and a chain's to the chain of that rack
         // that shares one. A rack or chain without such a match is new (or holds no device)
-        // and starts at its own target rather than ramping from another one's gains.
-        for slot in self.slots.iter_mut() {
+        // and starts at its own target rather than ramping from another one's gains. Except one
+        // that was silent for want of its devices, and has just got them.
+        for (at, slot) in self.slots.iter_mut().enumerate() {
             let RtSlot::Rack { chains, .. } = slot else { continue };
             let old = o.slots.iter().find_map(|b| match b {
                 RtSlot::Rack { chains: y, .. } if chains.iter().any(|c| y.iter().any(|p| c.shares_device(p))) => {
@@ -774,10 +785,15 @@ impl RtStrip {
                 }
                 _ => None,
             });
-            for c in chains.iter_mut() {
+            let before = match o.slots.get(at) {
+                Some(RtSlot::Rack { chains: y, .. }) if y.len() == chains.len() => y.as_slice(),
+                _ => &[],
+            };
+            for (i, c) in chains.iter_mut().enumerate() {
+                let empty = before.get(i).filter(|p| !p.active && p.devs.is_empty());
                 c.prev = match old.and_then(|y| y.iter().find(|p| c.shares_device(p))) {
                     Some(p) => p.prev,
-                    None => c.target(),
+                    None => empty.map_or(c.target(), |p| p.prev),
                 };
             }
         }
@@ -4296,6 +4312,32 @@ mod tests {
         cfgs[0].active = false;
         assert!(h.sync(&cfgs));
         assert!(!h.fades_out(1, None, false));
+    }
+
+    /// A rack chain that was off for want of its devices comes in with a ramp once it has them.
+    #[test]
+    fn a_rack_chain_that_waited_does_not_step_in() {
+        let chain = |active, devs| Chain {
+            vol: 0.0,
+            pan: 0.0,
+            active,
+            devs,
+        };
+        let cfgs = |chain| {
+            let mut t = track(1);
+            let chains = vec![chain];
+            t.slots = vec![Slot::Rack { enabled: true, chains }];
+            vec![t, master(2)]
+        };
+        let mut e = engine(cfgs(chain(false, vec![])), 64);
+        assert_eq!(steady(&mut e, &[0.5, 0.5], 2)[0], 0.0);
+        let dev = RackSlot {
+            dev: Some(gain(1.0)),
+            sidechain: None,
+        };
+        e.install(Engine::build(cfgs(chain(true, vec![dev])), SR, 64));
+        let out = run(&mut e, &[0.5, 0.5], 2, 64, &[]);
+        assert!(out[0][0] < 0.05 && out[0][63] > 0.45, "{:?}", out[0]);
     }
 
     /// A waiting Group, Return or Master holds back what goes through it, and only that.

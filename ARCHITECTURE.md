@@ -273,7 +273,8 @@ Shared state between threads:
       that takes longer than 10 s to load: in a show a dry strip is better than a silent one, most of
       all if the plugin sits on the Main. It comes in once it is loaded, for which it has 120 s, and
       the status line and the strip say so. Its 10 s start when its turn comes (vendors, in 17).
-    - A strip that already plays goes on while a device is added to it.
+    - A strip that already plays goes on while a device is added to it. A rack chain switched on
+      there is silent until it has its devices, and a rack stays bypassed (`ui::app::hold_racks`).
     - It comes in with a 10 ms fade once each of its devices gives its own sound
       (`Processor::settling`), after 1 s at most. Until then they run on silence: a plugin whose first
       blocks are not back passes its input on, and a delay after it would play that later.
