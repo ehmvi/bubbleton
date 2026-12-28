@@ -364,15 +364,31 @@ with a dummy mixer. Four groups of Linux tests are optional:
 
 - Tests that load real plugins or files written by the original skip themselves unless the
   data is under `fixtures/` (see `fixtures/README.md`).
-- Tests marked `#[ignore]` in the library need a display: run them under a private X server
-  (`Xvfb`), never on a desktop you are using.
+- Tests marked `#[ignore]` in the library: run them by name, never all at once. The editor tests
+  (`x11_`, `vst2_editor`, `vst3_editor`) need a private X server; without the plugins of
+  `fixtures/` the VST ones pass without testing anything. The `server_` tests need a private
+  PipeWire server, and those in `src/audio/jack.rs` use your real one if you start them without it.
+  `write_packaging_icons` rewrites `packaging/`.
 - The `#[ignore]` tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
   server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
-  tests refuse to run against any other server. The parking allocation test runs offline.
+  tests refuse to run against any other server, and seven of them fail without the plugins of
+  `fixtures/`. The parking allocation test runs offline.
 - `tests/programs_server.rs` adds a private WirePlumber and Pulse server, with hardware
   monitors disabled. The Linux development shell supplies pactl and JACK2 for the
   fallback tests. Run in that shell with build output outside the checkout. The tests
   require a private home and a short socket path under `/tmp`.
+
+The editor tests, on a private X server (with Nix, put
+`nix shell nixpkgs#xvfb-run -c tools/nix-shell.sh` in front):
+
+```sh
+env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS PIPEWIRE_REMOTE=none BUBBLETON_PRIVATE_X=1 \
+  xvfb-run -a cargo test --locked --lib -- --ignored --test-threads=1 x11_ vst2_editor vst3_editor
+```
+
+The tests of `tests/programs_server.rs`. For `tests/audio_server.rs` or the library's `server_`
+tests, leave out `PW_SESSION=1` and replace `--test programs_server` with `--test audio_server`
+or `--lib server_`:
 
 ```sh
 (
