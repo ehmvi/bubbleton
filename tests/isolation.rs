@@ -339,9 +339,11 @@ fn a_frozen_main_thread_keeps_the_sound() {
     let Some(rig) = Rig::new("Hostile.clap") else { return };
     let dev = rig.load("40");
     play_until(&dev, 0.25);
+    assert_eq!(dev.imp.fresh_state().unwrap(), [0x40]);
     rig.fail(MAIN, LOOP);
     std::thread::sleep(Duration::from_millis(100));
     let asked = Instant::now();
+    assert_eq!(dev.imp.fresh_state(), None);
     assert_eq!(dev.imp.state(), [0x40]);
     assert!(asked.elapsed() < Duration::from_secs(4));
     assert_eq!(dev.imp.health(), Health::NotAnswering);
@@ -384,6 +386,8 @@ fn a_crash_outside_audio_is_survived() {
         assert_eq!(dev.imp.state(), [0x40]);
         play_until(&dev, 1.0);
         play_until(&dev, 0.25);
+        // It has no restart left, so a preset must not go on with it.
+        assert_eq!(dev.imp.fresh_state(), None);
     }
 }
 

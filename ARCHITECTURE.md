@@ -36,13 +36,14 @@ has to keep.
 | `ui::leveler` | shared RL-2A controls and meters for the tile and editor |
 | `ui::perfmon` | Performance Monitor, per-device usage samples and parking control |
 | `ui::history` | undo and redo: whole-mixer snapshots, one checkpoint after each gesture, restore around running devices (matched by runtime device uid) |
+| `ui::spares` | devices that go on in a preset instead of being loaded again |
 | `ui::ops::clipboard`, `ui::ops::selection` | internal copy, cut and paste of devices and strips; device focus, Shift range and Ctrl set |
 
 Threads: main/UI thread (egui, `ui::App`), audio callback (engine), MIDI mapping thread,
 Linux plugin, plugin watcher and tray threads, instance-socket thread, short-lived workers (session autosave; on Linux the reader of plugin states for it; plugin loader for
 every external plugin: start-up, presets, undo, switching on, inserting, pasting, duplicating
-and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the reader of removed
-plugins' states for undo).
+and racks, built-ins still load at once; scan; RL-EQ plan builds; on Linux the readers of removed
+plugins' states for undo and of running plugins' states when a preset is chosen).
 
 Shared state between threads:
 - `EngineHandle` = `Arc<parking_lot::Mutex<Engine>>` + CPU load and parking option atomics. The audio callback holds
@@ -278,6 +279,22 @@ Shared state between threads:
       after 1 s if no block came.
     - The audio thread never waits for the first block of a new plugin, which is often late: that
       would cost the strips that already play their block.
+20. **Preset switch**: what both mixers have goes on (`ui::spares`). The old mixer plays until the
+    new one takes its place in one step (`Engine::replace`).
+    - A device goes on if path, class id, name and state are equal and its strip plays the same:
+      Audio From of a track, or the same Group, Return or Main. Whatever it still sounds of then
+      belongs there: a reverb on a Return rings out into the new preset. MIDI tracks load all
+      again, for held notes; IR Loader and IR Capture too, for their files.
+    - A strip whose devices all go on, in the same order and settings, plays on without a gap. Its
+      fader, sends and rack chains ramp from their old level to the new one within a block, as when
+      they are moved. A way it did not have starts from 0: another output, or a Return that does
+      not play on itself. Held notes and loudness are never taken over, and other strips take over
+      nothing.
+    - Other devices that go on are prepared again on the loader thread, which clears their delays,
+      and their strip waits only for those it does not have.
+    - The window waits at most 50 ms for the states of all plugins together (on macOS, where they
+      are read on its own thread, no further plugin is asked after that). One that is late,
+      crashed before or is known not to answer is loaded again.
 
 ## 3. Rules for changes
 

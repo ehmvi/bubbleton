@@ -139,6 +139,11 @@ pub trait Processor: Send + Sync {
     fn edited(&self) -> bool {
         true
     }
+    /// The state as the device has it now. `None` from a plugin that does not answer, or that
+    /// crashed before: [`Self::state`] then gives the last known one.
+    fn fresh_state(&self) -> Option<Vec<u8>> {
+        Some(self.state())
+    }
     fn set_state(&self, bytes: &[u8]);
     fn has_editor(&self) -> bool {
         false
@@ -728,6 +733,9 @@ pub(crate) mod slow {
         if key.ends_with("-fail") {
             return Err("Not a plugin".into());
         }
+        if key.starts_with("echo") {
+            return Ok((DevKind::Clap, super::echo::load()));
+        }
         let (_, imp) = crate::builtin::create(crate::model::BUILTIN_UTILITY).ok_or("no utility")?;
         let loaded = Loaded {
             name: "Slow".into(),
@@ -735,6 +743,78 @@ pub(crate) mod slow {
             imp,
         };
         Ok((DevKind::Clap, loaded))
+    }
+}
+
+/// What the [`slow`] test plugins with a key that starts with "echo" are: an effect that repeats
+/// its input for ever, until it is prepared again. The first byte of its state is its level in %.
+#[cfg(test)]
+pub(crate) mod echo {
+    use super::{Health, Loaded, Processor};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::Duration;
+
+    pub(crate) struct Echo {
+        state: Mutex<Vec<u8>>,
+        pub(crate) past: Mutex<Vec<f32>>,
+        /// Whether it reports to have crashed.
+        pub(crate) crashed: AtomicBool,
+        /// Whether it hangs. The next read of its state ends that, much later.
+        pub(crate) hangs: AtomicBool,
+    }
+
+    pub(super) fn load() -> Loaded {
+        let imp = Echo {
+            state: Mutex::new(vec![100]),
+            past: Mutex::default(),
+            crashed: AtomicBool::new(false),
+            hangs: AtomicBool::new(false),
+        };
+        Loaded {
+            name: "Echo".into(),
+            cid: String::new(),
+            imp: Box::new(imp),
+        }
+    }
+
+    impl Processor for Echo {
+        fn prepare(&self, _: f64, _: usize) {
+            *self.past.lock() = vec![0.0; 100];
+        }
+        fn process(&self, l: &mut [f32], r: &mut [f32]) {
+            let level = self.state.lock().first().map_or(1.0, |&s| f32::from(s) / 100.0);
+            let mut past = self.past.lock();
+            for (l, r) in l.iter_mut().zip(r) {
+                let old = past.remove(0);
+                past.push(old * 0.9 + *l);
+                (*l, *r) = ((*l + old) * level, (*r + old) * level);
+            }
+        }
+        fn state(&self) -> Vec<u8> {
+            self.state.lock().clone()
+        }
+        fn fresh_state(&self) -> Option<Vec<u8>> {
+            if self.hangs.load(Relaxed) {
+                std::thread::sleep(Duration::from_secs(6));
+                self.hangs.store(false, Relaxed);
+                return None;
+            }
+            Some(self.state())
+        }
+        fn set_state(&self, bytes: &[u8]) {
+            *self.state.lock() = bytes.to_vec();
+        }
+        fn health(&self) -> Health {
+            if self.crashed.load(Relaxed) {
+                Health::Crashed("crashed".into())
+            } else {
+                Health::Running
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
 }
 
