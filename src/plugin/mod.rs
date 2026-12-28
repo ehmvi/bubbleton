@@ -14,6 +14,7 @@ pub mod host_thread;
 pub mod isolated;
 pub(crate) mod pool;
 pub mod scan;
+pub mod trust;
 pub mod vst2;
 pub mod vst2_abi;
 pub mod vst3;

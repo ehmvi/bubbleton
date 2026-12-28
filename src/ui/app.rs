@@ -773,6 +773,7 @@ impl App {
 
     pub(super) fn tick_before_ui(&mut self) {
         self.core.ticks += 1;
+        self.share_trust();
         self.poll_loader();
         #[cfg(target_os = "linux")]
         if self.audio.as_ref().is_some_and(|a| a.server_lost()) {
@@ -1616,6 +1617,20 @@ impl App {
         }
     }
 
+    /// Tells the plugin check which folders and files the session allows.
+    fn share_trust(&self) {
+        crate::plugin::trust::share(&self.sess.plugin_dirs, &self.sess.allowed_plugins);
+    }
+
+    /// The user chose this plugin file (dropped it on the window): it may load wherever it is.
+    pub fn allow_plugin(&mut self, path: &str) {
+        if !self.sess.allowed_plugins.iter().any(|p| p == path) {
+            self.sess.allowed_plugins.push(path.to_string());
+            self.dirty = true;
+        }
+        self.share_trust();
+    }
+
     /// Append a saved rack to a strip, preserving the unloaded slots of inactive chains.
     pub fn load_rack(&mut self, strip: usize, path: &Path) {
         let rack = match persist::load_rack_desc(path) {
@@ -2037,6 +2052,7 @@ impl App {
     }
 
     fn spawn_loader(&mut self, why: LoadWhy) {
+        self.share_trust();
         // Before the plugins, so that a slow one holds up its own strip only.
         if AUDIO_FIRST && why == LoadWhy::Start && self.audio.is_none() {
             self.restart_audio();

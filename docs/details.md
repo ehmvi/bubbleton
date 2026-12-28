@@ -116,6 +116,10 @@ driver is available, or install the standalone release archive.
 
 ## Safety & reliability notes
 
+- Loading a plugin runs its code. Bubbleton loads only plugins from your plugin folders
+  (**Settings → Plug-Ins**) and plugin files you drop on the window, so a rack or preset from
+  someone else cannot run a file that came with it. To use a plugin from elsewhere, drop it on
+  the window once, or add its folder in Settings.
 - Parts of `session.json` that cannot be read (a damaged value, or one from a newer version) are left
   out or take their defaults, and the rest is kept. A level that cannot be read becomes silence. The
   original is first copied to `session.json.bad`, and the status line says so. A preset works the
