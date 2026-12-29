@@ -162,8 +162,6 @@ const SAT_INV_REF: f64 = 0.25;
 /// `atanh(1 / sqrt(3))`: cancels the 3rd-order Taylor term of `tanh(k*x + BIAS)` at zero,
 /// giving clean, warm 2nd-order even harmonics for Dist 2.
 const DIST2_BIAS: f64 = 0.658_478_948_462_408_3;
-/// `tanh(DIST2_BIAS) = 1 / sqrt(3)`.
-const DIST2_OFFSET: f64 = 0.577_350_269_189_625_7;
 /// `1 / (1 - tanh(DIST2_BIAS)^2) = 1.5`, normalizing small-signal gain to 1.
 const DIST2_NORM: f64 = 1.5;
 
@@ -179,20 +177,25 @@ fn ln_cosh(z: f64) -> f64 {
 }
 
 /// First-order antiderivative-antialiased waveshaper (`f(x)` and its exact antiderivative `F(x)`).
+/// `dist2_offset` is `DIST2_BIAS.tanh()` evaluated by the host's `libm` so `f(0) == 0` bit-for-bit
+/// across platforms.
 #[inline]
-fn shape_sample(mode: DistMode, x: f64, prev: f64) -> f64 {
+fn shape_sample(mode: DistMode, x: f64, prev: f64, dist2_offset: f64) -> f64 {
+    if x == 0.0 && prev == 0.0 {
+        return 0.0;
+    }
     let delta = x - prev;
     if delta.abs() < 1e-4 {
         let mid = 0.5 * (x + prev);
         return match mode {
             DistMode::Off => (CLEAN_K * mid).tanh() / CLEAN_K,
-            DistMode::Dist2 => (DIST2_NORM / DIST2_K) * ((DIST2_K * mid + DIST2_BIAS).tanh() - DIST2_OFFSET),
+            DistMode::Dist2 => (DIST2_NORM / DIST2_K) * ((DIST2_K * mid + DIST2_BIAS).tanh() - dist2_offset),
             DistMode::Dist3 => (DIST3_K * mid).tanh() / DIST3_K,
         };
     }
     let antideriv = |v: f64| match mode {
         DistMode::Off => ln_cosh(CLEAN_K * v) / (CLEAN_K * CLEAN_K),
-        DistMode::Dist2 => (DIST2_NORM / DIST2_K) * (ln_cosh(DIST2_K * v + DIST2_BIAS) / DIST2_K - DIST2_OFFSET * v),
+        DistMode::Dist2 => (DIST2_NORM / DIST2_K) * (ln_cosh(DIST2_K * v + DIST2_BIAS) / DIST2_K - dist2_offset * v),
         DistMode::Dist3 => ln_cosh(DIST3_K * v) / (DIST3_K * DIST3_K),
     };
     (antideriv(x) - antideriv(prev)) / delta
@@ -294,6 +297,7 @@ impl Channel {
 pub struct Compressor {
     sr: f64,
     hp: HighPass,
+    dist2_offset: f64,
     dc_coeff: f32,
     dist_att: f32,
     dist_rel: f32,
@@ -315,6 +319,7 @@ impl Compressor {
         Self {
             sr,
             hp: HighPass::new(sr, 80.0),
+            dist2_offset: DIST2_BIAS.tanh(),
             dc_coeff: coeff_from_ms(sr, 32.0), // ~5 Hz DC blocker
             dist_att: coeff_from_ms(sr, 5.0),
             dist_rel: coeff_from_ms(sr, 120.0),
@@ -368,6 +373,7 @@ impl Compressor {
         };
 
         let hp = self.hp;
+        let dist2_offset = self.dist2_offset;
         let dc_c = self.dc_coeff;
         let dist_att = self.dist_att;
         let dist_rel = self.dist_rel;
@@ -433,8 +439,8 @@ impl Compressor {
             let ul = f64::from(dl * comp_g) * sat_in;
             let ur = f64::from(dr * comp_g) * sat_in;
 
-            let yl = shape_sample(settings.dist, ul, left.prev_sat);
-            let yr = shape_sample(settings.dist, ur, right.prev_sat);
+            let yl = shape_sample(settings.dist, ul, left.prev_sat, dist2_offset);
+            let yr = shape_sample(settings.dist, ur, right.prev_sat, dist2_offset);
             left.prev_sat = ul;
             right.prev_sat = ur;
 
@@ -511,14 +517,24 @@ mod tests {
 
     #[test]
     fn silence_stays_zero_and_non_finite_recovers() {
-        let mut d = Compressor::new(48000.0);
-        let mut l = [0.0; 256];
-        let mut r = [0.0; 256];
-        let (gr, glow) = d.process(&mut l, &mut r, Settings::default());
-        assert_eq!((gr, glow), (0.0, 0.0));
-        assert!(l.iter().all(|&v| v == 0.0));
-        assert!(r.iter().all(|&v| v == 0.0));
+        for dist in [DistMode::Off, DistMode::Dist2, DistMode::Dist3] {
+            let mut d = Compressor::new(48000.0);
+            let mut l = [0.0; 256];
+            let mut r = [0.0; 256];
+            let (gr, glow) = d.process(
+                &mut l,
+                &mut r,
+                Settings {
+                    dist,
+                    ..Default::default()
+                },
+            );
+            assert_eq!((gr, glow), (0.0, 0.0), "{dist:?}");
+            assert!(l.iter().all(|&v| v == 0.0), "{dist:?}");
+            assert!(r.iter().all(|&v| v == 0.0), "{dist:?}");
+        }
 
+        let mut d = Compressor::new(48000.0);
         let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
         let mut ok = [0.25; 4];
         d.process(
