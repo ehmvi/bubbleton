@@ -6,6 +6,8 @@ pub mod programs;
 mod pw;
 #[cfg(target_os = "linux")]
 mod wait;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use jack::require_private_pipewire;
 #[cfg(target_os = "linux")]
 pub use jack::*;
 #[cfg(target_os = "linux")]

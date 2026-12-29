@@ -367,8 +367,8 @@ with a dummy mixer. Four groups of Linux tests are optional:
 - Tests marked `#[ignore]` in the library: run them by name, never all at once. The editor tests
   (`x11_`, `vst2_editor`, `vst3_editor`) need a private X server; without the plugins of
   `fixtures/` the VST ones pass without testing anything. The `server_` tests need a private
-  PipeWire server, and those in `src/audio/jack.rs` use your real one if you start them without it.
-  `write_packaging_icons` rewrites `packaging/`.
+  PipeWire server and refuse to run against any other. `write_packaging_icons` rewrites
+  `packaging/`.
 - The `#[ignore]` tests in `tests/audio_server.rs` measure the signal path on a private PipeWire
   server started by `tools/private-pipewire.sh`; the top of that file has the commands. The
   tests refuse to run against any other server, and seven of them fail without the plugins of
