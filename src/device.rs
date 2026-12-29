@@ -62,6 +62,7 @@ impl Param {
 pub enum DevKind {
     Eq,
     Leveler,
+    Compressor,
     Limiter,
     Utility,
     Gate,

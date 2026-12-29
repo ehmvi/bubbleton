@@ -30,6 +30,8 @@ pub const W_VOICE: f32 = 330.0;
 pub const W_TUNER: f32 = 330.0;
 /// A 420 × 84 dashboard with four points of tile padding on each side.
 pub const W_LEVELER: f32 = 428.0;
+/// A 460 × 84 dashboard with four points of tile padding on each side.
+pub const W_COMPRESSOR: f32 = 468.0;
 /// Width of the "+ Add to <chain>" zone.
 pub const W_ADD: f32 = 110.0;
 /// Minimum width of the drop zone.
@@ -359,6 +361,7 @@ impl DevView {
             Body::Rack => W_RACK,
             Body::Plugin(_) => W_DEV,
             Body::Builtin(dev) if dev.kind == DevKind::Leveler => W_LEVELER,
+            Body::Builtin(dev) if dev.kind == DevKind::Compressor => W_COMPRESSOR,
             Body::Builtin(dev) if dev.kind == DevKind::Gate => W_GATE,
             Body::Builtin(dev) if dev.kind == DevKind::Voice => W_VOICE,
             Body::Builtin(dev) if dev.kind == DevKind::Tuner => W_TUNER,
@@ -961,7 +964,9 @@ fn device_body(app: &mut App, ui: &mut egui::Ui, id: Id, f: Rect, loc: DevLoc, v
             if dev.kind == DevKind::Eq && body.clicked() && ui.input(|i| !i.modifiers.shift && !i.modifiers.command) {
                 app.panel_ui.open_window(ui.ctx(), dev);
             }
-            if dev.kind == DevKind::Leveler && body.on_hover_text("Click for a bigger window").clicked() {
+            if matches!(dev.kind, DevKind::Leveler | DevKind::Compressor)
+                && body.on_hover_text("Click for a bigger window").clicked()
+            {
                 app.panel_ui.open_window(ui.ctx(), dev);
             }
             let mut bui = ui.new_child(UiBuilder::new().id_salt(id.with("panel")).max_rect(f));
@@ -1504,6 +1509,30 @@ mod tests {
         let clicks = click(&mut app, &ctx, 2.0, origin + vec2(208.0, 20.0));
         assert!(matches!(clicks.as_slice(), [Cmd::SelectDev(_)]));
         assert!(!app.panel_ui.levelers.is_empty());
+    }
+
+    #[test]
+    fn compressor_controls_leave_display_clicks_for_the_editor() {
+        let mut app = test_app();
+        let ch = &mut app.chans[app.cur];
+        let desc = PluginDesc::builtin(crate::model::BUILTIN_8, "RL-8");
+        let dev = crate::device::load(&desc, 48000.0, 128).unwrap();
+        ch.s.plugins = vec![desc];
+        ch.live = vec![Live::Dev(dev.clone())];
+        let ctx = egui::Context::default();
+        ctx.run_ui(input(0.0, vec![]), |ui| show(&mut app, ui))
+            .textures_delta
+            .clear();
+        let origin = pos2(26.0, 667.0);
+        // Click NUKE button (row 1, col 3 -> x ~ 430, y ~ 48).
+        assert!(click(&mut app, &ctx, 0.2, origin + vec2(430.0, 48.0)).is_empty());
+        assert_eq!(dev.imp.params()[4].get(), 7.0);
+        assert!(app.dirty);
+        assert!(app.panel_ui.compressors.is_empty());
+        // Click non-interactive GR meter area (x ~ 330, y ~ 14) to open the bigger window.
+        let clicks = click(&mut app, &ctx, 2.0, origin + vec2(330.0, 14.0));
+        assert!(matches!(clicks.as_slice(), [Cmd::SelectDev(_)]));
+        assert!(!app.panel_ui.compressors.is_empty());
     }
 
     #[test]

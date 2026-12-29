@@ -20,6 +20,7 @@ use std::time::Instant;
 pub mod app;
 pub mod browser;
 pub mod bubble;
+mod compressor;
 mod device_windows;
 pub mod devices;
 pub mod dialogs;

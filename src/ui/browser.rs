@@ -491,6 +491,7 @@ mod tests {
                 "Microphone   (saved rack)",
                 "RL-EQ   (built-in)",
                 "RL-2A   (built-in)",
+                "RL-8   (built-in)",
                 "Limiter   (built-in)",
                 "Utility   (built-in)",
                 "Adaptive Gate   (built-in)",
