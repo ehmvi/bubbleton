@@ -6,6 +6,10 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+- **Blood theme.** Pick **Blood** in Preferences → Appearance for pitch-obsidian surfaces,
+  arterial crimson accents, and viscous pendant blood-drop faders that stretch, splatter with
+  rail drips on mute, and coalesce on return.
+
 ### Added
 
 - **Blood** theme in Preferences → Appearance: obsidian surfaces, razor-sharp arterial crimson
