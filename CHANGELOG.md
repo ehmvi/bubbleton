@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 - **RL-Clear.** Reduce background noise on a microphone track with one Amount control, 10 ms of
   latency, and no noise-learning step.
 - **RL-8.** A fast zero-latency compressor with eight ratios from 1:1 to NUKE, a sidechain
