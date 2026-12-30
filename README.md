@@ -12,14 +12,14 @@ Route microphones, guitars, instruments, and apps in real time, chain your favou
 
 Requires **macOS 14.2** or newer.
 
-1. Download **`bubbleton-0.5.6-universal-macos.zip`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
+1. Download **`bubbleton-0.6.0-universal-macos.zip`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
 2. Unzip it and drag **Bubbleton.app** into **Applications**.
 3. Open Bubbleton. If macOS shows a warning (the app is not notarized), open **System Settings → Privacy & Security** and click **Open Anyway**.
 
 *Using Nix on Apple Silicon?* Run it straight away with:
 
 ```sh
-nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.6.tar.gz
+nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.6.0.tar.gz
 ```
 
 ### NixOS
@@ -29,14 +29,14 @@ Make sure PipeWire is enabled (`services.pipewire.enable = true;`).
 **Try it right away:**
 
 ```sh
-nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.6.tar.gz
+nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.6.0.tar.gz
 ```
 
 **Install in your flake configuration:**
 
 ```nix
 {
-  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.6.tar.gz";
+  inputs.bubbleton.url = "https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.6.0.tar.gz";
   inputs.bubbleton.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { nixpkgs, bubbleton, ... }: {
@@ -55,11 +55,11 @@ nix run https://github.com/ehmvi/Bubbleton/archive/refs/tags/v0.5.6.tar.gz
 
 Requires **PipeWire with JACK support** (`pipewire-jack`) and glibc 2.35+.
 
-1. Download **`bubbleton-0.5.6-x86_64-linux.tar.gz`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
+1. Download **`bubbleton-0.6.0-x86_64-linux.tar.gz`** from the [Releases](https://github.com/ehmvi/Bubbleton/releases) page.
 2. Extract it for your user:
 
 ```sh
-tar -xzf bubbleton-0.5.6-x86_64-linux.tar.gz -C ~/.local --strip-components=1
+tar -xzf bubbleton-0.6.0-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 ```
 
 3. Launch `bubbleton` (on Debian/Ubuntu, run `pw-jack bubbleton`).
@@ -70,7 +70,7 @@ tar -xzf bubbleton-0.5.6-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 
 - Mix audio, MIDI instruments, groups, and return buses with sends, solo/mute, and peak/LUFS meters.
 - Load CLAP, VST3 and VST2 plugins with their native editors, and build parallel Audio Effect Racks you can save as `.bubbletonrack` files.
-- Shape sound with the built-in RL-EQ equalizer (up to 100 bands, dynamic and linear-phase modes) and the RL-2A leveling compressor.
+- Shape sound with the built-in RL-EQ equalizer (up to 100 bands, dynamic and linear-phase modes), the RL-2A leveling compressor, and the RL-8 fast compressor.
 - Clean up inputs with RL-Clear, Voice Cleaner and Adaptive Gate (with noise learning), and use the Strobe Tuner, WAV IR Loader & Capture, Limiter, and Utility devices.
 - Sidechain from any track, group, return, or clean input.
 - On Linux, pick a running program under **Audio From** or **Audio To** to mix it or let it record a strip.

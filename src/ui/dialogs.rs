@@ -30,6 +30,16 @@ pub const WHATS_NEW_TITLE: &str = concat!("What's new in Bubbleton ", env!("CARG
 /// Bubbleton release notes, newest first. Keep older entries for users who skip releases.
 pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
+        "0.6.0",
+        "RL-Clear",
+        "Speech-preserving noise reduction for microphone tracks with a single Amount control, 10 ms of latency, and no noise-learning step.",
+    ),
+    (
+        "0.6.0",
+        "RL-8",
+        "A fast zero-latency compressor with eight ratios from 1:1 to NUKE, a 10:1 optical mode, a sidechain high-pass filter, Mix, and Dist 2 and Dist 3 saturation that lights up red as you drive it.",
+    ),
+    (
         "0.5.0",
         "Safer sessions",
         "A damaged value no longer resets the whole mixer, a save that fails tells you, and the last five good sessions are kept next to the current one.",
