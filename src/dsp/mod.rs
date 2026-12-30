@@ -1,4 +1,5 @@
 //! Signal processing building blocks. No dependency on the engine, the UI or the plugins.
+pub mod clear;
 pub mod compressor;
 pub mod convolver;
 pub mod eq;
@@ -8,6 +9,7 @@ pub mod leveler;
 pub mod limiter;
 pub mod lufs;
 pub mod resample;
+pub(crate) mod rnnoise;
 pub mod tuner;
 pub mod utility;
 pub mod voice;

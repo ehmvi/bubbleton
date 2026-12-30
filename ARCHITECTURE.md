@@ -10,10 +10,10 @@ has to keep.
 | --- | --- |
 | `model` | serialised types, palette, theme, id repair, hex |
 | `paths`, `persist` | file locations; reading and writing session, presets, theme, scan cache; `persist::ask` converts Ableton Live themes |
-| `dsp::*` | gain/pan/fader laws, LUFS, RL-2A leveler, RL-8 compressor, limiter, utility, adaptive gate, voice cleaner, strobe tuner, WAV, sinc resampler, convolver |
+| `dsp::*` | gain/pan/fader laws, LUFS, RL-2A leveler, RL-8 compressor, limiter, utility, adaptive gate, RL-Clear noise reduction, voice cleaner, strobe tuner, WAV, sinc resampler, convolver |
 | `dsp::eq` | RL-EQ filters, dynamics, linear-phase convolution, spectrum, response curves, JSON and Pro-Q import |
 | `device` | the `Device` shared by UI and engine; `Processor` trait; `Live`; loading a chain |
-| `builtin::*` | RL-EQ, RL-2A, RL-8, Limiter, Utility, Adaptive Gate, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
+| `builtin::*` | RL-EQ, RL-2A, RL-8, Limiter, Utility, Adaptive Gate, RL-Clear, Voice Cleaner, IR Loader, IR Capture, Strobe Tuner as devices |
 | `engine` | the mixer: routing, sidechain history rings, latency compensation, topological order, ramps, sends, solo, meters, racks, MIDI tracks, idle parking and device timing |
 | `audio` | JACK on Linux, Core Audio and Core MIDI on macOS |
 | `audio::wait` | Linux: waits on a helper thread for an audio server that is gone |

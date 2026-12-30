@@ -11,6 +11,7 @@ What changed in each version of Bubbleton. The format follows
 - RL-8, a fast zero-latency built-in compressor with eight ratios from 1:1 (warmth only) to
   NUKE, a 10:1 optical mode, a sidechain high-pass filter, parallel Mix, and two harmonic
   distortion modes (Dist 2 and Dist 3) whose buttons light up red the harder you drive them.
+- RL-Clear: speech-preserving noise reduction for microphone tracks, with an Amount control and a live removal meter.
 
 ## [0.5.6] - 2026-12-28
 

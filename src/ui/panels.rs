@@ -4,7 +4,7 @@
 use super::style::{col, mono, theme};
 use super::widgets;
 use super::{App, Cmd, DevLoc};
-use crate::builtin::{self, ircapture, ircapture::IrCapture, irloader::IrLoader};
+use crate::builtin::{self, clear::Clear, ircapture, ircapture::IrCapture, irloader::IrLoader};
 use crate::builtin::{
     gate::AdaptiveGate,
     tuner::StrobeTuner,
@@ -31,6 +31,10 @@ const DRAG_PX_FINE: f32 = 600.0;
 
 /// Hover text of the Strobe Tuner's A4 box.
 const A4_TIP: &str = "What to tune to. Drag or type, double-click for 440 Hz.";
+const CLEAR_TIP: &str = concat!(
+    "How much noise and room to remove. 0 % leaves your voice untouched but keeps the same delay. ",
+    "Switch this device off for zero delay."
+);
 const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then IR Capture. Click Capture IR on either.";
 
 /// State owned by this module.
@@ -113,12 +117,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
                 p.set(if v >= 0.5 { 0.0 } else { 1.0 });
                 app.dirty = true;
             }
-        } else if value_bar(app, ui, id, c, p, None) {
-            app.dirty = true;
+        } else {
+            let tip = (dev.kind == DevKind::Clear && i == 0).then_some(CLEAR_TIP);
+            if value_bar(app, ui, id, c, p, tip) {
+                app.dirty = true;
+            }
         }
     }
     match dev.kind {
         DevKind::Eq => super::eq::tile(&painter, rect, dev),
+        DevKind::Clear => {
+            if let (Some(clear), Some(row)) = (dev.imp.as_any().downcast_ref::<Clear>(), row_rect(rect, 1)) {
+                let y = row.center().y;
+                painter.text(
+                    pos2(rect.left() + 4.0, y),
+                    Align2::LEFT_CENTER,
+                    "Removing",
+                    mono(FONT),
+                    col(t.text),
+                );
+                let mut track =
+                    Rect::from_min_max(pos2(rect.left() + 66.0, y - 5.0), pos2(rect.right() - 4.0, y + 5.0));
+                painter.rect_filled(track, 1.0, col(t.panel));
+                let frac = clear_removing(clear) as f32 / 1000.0;
+                if frac > 0.0 {
+                    track.min.x = track.right() - frac * track.width();
+                    painter.rect_filled(track, 1.0, col(t.orange));
+                }
+            }
+        }
         DevKind::Gate => {
             if let Some(gate) = gate {
                 gate_panel(app, ui, rect, gate, loc, sidechain);
@@ -432,6 +459,18 @@ fn gate_panel(app: &mut App, ui: &mut egui::Ui, f: Rect, gate: &AdaptiveGate, lo
 /// the value itself still creeps.
 pub(super) fn removing(voice: &VoiceCleaner) -> f32 {
     (voice.removing() * (1000. / -40.)).round().clamp(0., 1000.) / 1000.
+}
+
+/// Length of RL-Clear's Removing bar in 1/1000 steps, from 0 dB (`0`) to -40 dB (`1000`).
+pub(super) fn clear_removing(clear: &Clear) -> u16 {
+    removal_steps(clear.removing())
+}
+
+fn removal_steps(db: f32) -> u16 {
+    if !db.is_finite() {
+        return 0;
+    }
+    (-db * 25.0).round().clamp(0.0, 1000.0) as u16
 }
 
 /// Bottom of the gate's Trigger bar in dB.
@@ -913,7 +952,8 @@ fn in_a_chain(app: &App, dev: &DeviceRef) -> bool {
 mod tests {
     use super::*;
     use crate::model::{
-        BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY, PluginDesc, Session,
+        BUILTIN_CLEAR, BUILTIN_IRCAPTURE, BUILTIN_IRLOADER, BUILTIN_LIMITER, BUILTIN_TUNER, BUILTIN_UTILITY,
+        PluginDesc, Session,
     };
     use egui::vec2;
 
@@ -1570,6 +1610,126 @@ mod tests {
             );
             assert!(!line.contains('\n'), "{name}: one line");
         }
+    }
+
+    #[test]
+    fn clear_removing_quantizes_db_to_thousandths() {
+        for (db, steps) in [
+            (0.0, 0),
+            (-0.01, 0),
+            (-0.04, 1),
+            (-12.5, 313),
+            (-20.0, 500),
+            (-39.99, 1000),
+            (-40.0, 1000),
+            (-60.0, 1000),
+            (3.0, 0),
+            (f32::NAN, 0),
+            (f32::INFINITY, 0),
+            (f32::NEG_INFINITY, 0),
+        ] {
+            assert_eq!(removal_steps(db), steps, "{db}");
+        }
+        let dev = Clear::new();
+        assert_eq!(clear_removing(&dev), 0);
+        for (db, steps) in [(0.0, 0), (-20.0, 500), (-40.0, 1000), (f32::NAN, 0)] {
+            dev.set_removing(db);
+            assert_eq!(clear_removing(&dev), steps, "{db}");
+        }
+    }
+
+    #[test]
+    fn clear_tile_draws_amount_and_removing_meter_in_normal_and_short_panels() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(BUILTIN_CLEAR, "RL-Clear");
+        let dev = crate::device::load(&desc, 48000.0, 256).unwrap();
+        let clear = dev.imp.as_any().downcast_ref::<Clear>().unwrap();
+        clear.set_removing(-20.0);
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        let normal = Rect::from_min_size(pos2(20., 20.), vec2(crate::ui::devices::W_SMALL - 8., 83.));
+        let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, normal, &dev, loc, None));
+        out.textures_delta.clear();
+        let text = labels(&out);
+        assert!(text.contains(&"Amount") && text.contains(&"100 %") && text.contains(&"Removing"));
+        assert!(clipped(&out).is_empty(), "clipped: {:?}", clipped(&out));
+        let (bar_left, bar_right) = (normal.left() + 66.0, normal.right() - 4.0);
+        let y = normal.top() + 3.0 + PITCH + ROW_H / 2.0;
+        let rects: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .filter(|r| r.height() == 10.0 && (r.center().y - y).abs() < 0.001)
+            .collect();
+        assert_eq!(rects.len(), 2, "track and fill");
+        assert!(rects.iter().any(|r| r.left() == bar_left && r.right() == bar_right));
+        let expected = (bar_right - bar_left) * 0.5;
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.right() == bar_right && (r.width() - expected).abs() < 0.001),
+            "fill width in {rects:?}"
+        );
+
+        // Short panel: the second row does not fit and is not drawn.
+        let short = Rect::from_min_size(pos2(20., 20.), vec2(crate::ui::devices::W_SMALL - 8., 34.));
+        let mut out = ctx.run_ui(input(vec![], 0.0), |ui| show(&mut app, ui, short, &dev, loc, None));
+        out.textures_delta.clear();
+        let text = labels(&out);
+        assert!(text.contains(&"Amount") && text.contains(&"100 %"));
+        assert!(!text.contains(&"Removing"));
+        let short_y = short.top() + 3.0 + PITCH + ROW_H / 2.0;
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect.height() == 10.0 && (r.rect.center().y - short_y).abs() < 0.001)));
+    }
+
+    #[test]
+    fn clear_tile_amount_bar_tip_and_double_click_reset_without_engine_sync() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(Session::default());
+        let desc = PluginDesc::builtin(BUILTIN_CLEAR, "RL-Clear");
+        let dev = crate::device::load(&desc, 48000.0, 256).unwrap();
+        dev.imp.params()[0].set(40.0);
+        let loc = DevLoc {
+            strip: 0,
+            dev: 1,
+            chain: None,
+        };
+        let f = Rect::from_min_size(pos2(20., 20.), vec2(crate::ui::devices::W_SMALL - 8., 83.));
+        let mut time = 0.0;
+        let mut step = |app: &mut App, events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(input(events, time), |ui| show(app, ui, f, &dev, loc, None));
+            out.textures_delta.clear();
+            out
+        };
+        let at = ctrl_rect(f, row_rect(f, 0).unwrap()).center();
+        step(&mut app, vec![egui::Event::PointerMoved(at)]);
+        let mut seen_tip = false;
+        for _ in 0..40 {
+            if labels(&step(&mut app, vec![])).contains(&CLEAR_TIP) {
+                seen_tip = true;
+                break;
+            }
+        }
+        assert!(seen_tip, "Amount hover tip not shown");
+        app.dirty = false;
+        app.need_sync = false;
+        for _ in 0..2 {
+            step(&mut app, vec![press(at, true)]);
+            step(&mut app, vec![press(at, false)]);
+        }
+        step(&mut app, vec![]);
+        assert_eq!(dev.imp.params()[0].get(), 100.0);
+        assert!(app.dirty);
+        assert!(!app.need_sync);
     }
 
     /// With no note, the tuner's prompt stays whole to the left of the strobe.

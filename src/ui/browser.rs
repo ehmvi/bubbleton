@@ -2,7 +2,7 @@
 use super::style::{col, readable_on, theme};
 use super::{App, BrowserTarget, Cmd, DevLoc};
 use crate::builtin;
-use crate::model::{Entry, PluginDesc, RACK_NAME, Session, Theme};
+use crate::model::{BUILTIN_CLEAR, Entry, PluginDesc, RACK_NAME, Session, Theme};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -196,8 +196,10 @@ fn rows(chain_target: bool, sess: &Session, racks: &[(String, PathBuf)], query: 
             favourite,
         });
     };
+    const CLEAR_ALIASES: &[&str] = &["voice", "noise", "denoise", "neural"];
     for (i, (path, name)) in builtin::LIST.iter().enumerate() {
-        if keep(name) {
+        let alias = *path == BUILTIN_CLEAR && CLEAR_ALIASES.iter().any(|alias| keep(alias));
+        if keep(name) || alias {
             plugin(Item::Builtin(i), name, "(built-in)", format!("{path}|"));
         }
     }
@@ -495,6 +497,7 @@ mod tests {
                 "Limiter   (built-in)",
                 "Utility   (built-in)",
                 "Adaptive Gate   (built-in)",
+                "RL-Clear   (built-in)",
                 "Voice Cleaner   (built-in)",
                 "IR Loader   (built-in)",
                 "IR Capture   (built-in)",
@@ -634,6 +637,15 @@ mod tests {
         // The suffixes are not part of what is searched.
         assert!(rows(false, &c, &[], "vst").is_empty());
         assert!(rows(false, &c, &[], "built-in").is_empty());
+        // RL-Clear keeps its name and also matches its search aliases.
+        assert_eq!(texts(&rows(false, &c, &[], "clear")), ["RL-Clear   (built-in)"]);
+        for q in ["noise", "denoise", "neural"] {
+            assert_eq!(texts(&rows(false, &c, &[], q)), ["RL-Clear   (built-in)"], "{q}");
+        }
+        assert_eq!(
+            texts(&rows(false, &c, &[], "voice")),
+            ["RL-Clear   (built-in)", "Voice Cleaner   (built-in)"]
+        );
     }
 
     #[test]
