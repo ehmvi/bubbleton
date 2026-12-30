@@ -718,6 +718,18 @@ fn failed_writes_keep_the_old_file() {
 }
 
 #[test]
+fn blood_theme_round_trips_through_theme_file() {
+    let d = tmp_dir("blood-theme");
+    let f = d.join("theme.json");
+    persist::save_theme_to(&f, &Theme::BLOOD).unwrap();
+    let text = read(&f);
+    assert!(text.contains(r#""fader": "blood_drop""#), "{text}");
+    assert_eq!(persist::load_theme_file(&f), Some(Theme::BLOOD));
+    assert_eq!(Theme::BLOOD.fader, model::FaderStyle::BloodDrop);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn out_of_range_floats_survive_a_save_and_reload() {
     let mut s = Session::default();
     model::repair(&mut s.strips);

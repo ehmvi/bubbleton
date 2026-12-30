@@ -33,15 +33,91 @@ float panel(vec2 p, vec2 at, vec2 size, float turn, float soft) {
     return e.x * e.y;
 }
 
+// Each voice on Main feeds a narrow stream. Lighter reds transmit more light.
+float stream(vec4 part, float i, vec2 flow) {
+    float a = motion.w * 0.45 + i * 2.094;
+    float width = 1.0 - smoothstep(0.0, 0.60, length(flow - 0.68 * vec2(cos(a), sin(a))));
+    return width * sqrt(part.a) * dot(part.rgb, vec3(2.4, 0.6, 0.3));
+}
+
+// A pendant drop. At each height the cross-section is a circle, narrower at the neck.
+vec3 blood(vec2 D) {
+    float down = max(motion.x, 0.0), up = max(-motion.x, 0.0);
+    float heat = motion.z, t = motion.w, seed = shape.w;
+    float pulse = heat * (0.5 + 0.5 * sin(7.0 * t + seed));
+    vec2 d = D;
+    if (motion.y + heat > 0.0) {
+        float a = atan(d.y, d.x);
+        float slosh = 0.36 * cos(2.0 * a + 5.0 * t) + 0.20 * cos(3.0 * a - 7.0 * t + seed);
+        float ripple = 0.008 * heat * sin(4.0 * a - 6.0 * t + seed);
+        d /= 1.0 + motion.y * slosh + ripple + 0.008 * pulse;
+    }
+    float height = d.y < 0.0 ? 1.32 + down - 0.45 * up : 1.04 + up;
+    float y = d.y / height, neck = clamp(-y, 0.0, 1.0);
+    float width = (1.0 - 0.24 * down) * (1.0 - 0.63 * neck * neck);
+    float depth2 = (1.0 - y * y) * width * width - d.x * d.x;
+
+    // The gradient of squared depth gives both pixel coverage and the normal, even in a slosh.
+    vec2 slope = vec2(dFdx(depth2), -dFdy(depth2));
+    float edge = depth2 / max(length(slope), 0.00001);
+    float cover = smoothstep(-0.65, 0.65, edge);
+    if (cover <= 0.0) discard;
+    float z = sqrt(max(depth2, 0.0));
+    float pixels = shape.z * u_ppp;
+    vec3 n = normalize(vec3(-0.5 * pixels * slope, z));
+
+    // Twist the three streams on Main. Track colours vary the density and warmth of the red.
+    vec3 dye = linear(tint.rgb);
+    float absorption = 5.2 + 0.9 * dye.b - 1.2 * dye.r;
+    if (part0.a + part1.a + part2.a > 0.0) {
+        float turn = 6.0 * z + 0.25 * sin(2.0 * t + 5.0 * y + seed);
+        vec2 flow = mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * d;
+        float streams = stream(part0, 0.0, flow) + stream(part1, 1.0, flow) + stream(part2, 2.0, flow);
+        absorption = max(2.8, absorption - streams);
+    }
+    vec3 arterial = linear(vec3(0.85, 0.075, 0.16) + vec3(0.10, 0.06, 0.10) * dye);
+    float thickness = z * smoothstep(0.0, 0.65, z);
+    float through = exp(-thickness * absorption);
+    vec3 v = linear(vec3(0.155, 0.016, 0.039)) + arterial * through * (1.0 + pulse * 0.18);
+    vec3 rail = linear(raw(P - n.xy * shape.z * 0.21));
+    v += rail * vec3(0.42, 0.045, 0.06) * through;
+
+    // Light entering the upper left pools on the far side of the meniscus.
+    float gather = max(dot(n.xy, vec2(0.60, 0.80)), 0.0);
+    float pool = exp(-48.0 * (z - 0.48) * (z - 0.48));
+    v += vec3(0.69, 0.034, 0.022) * gather * gather * pool;
+    v *= 1.0 - 0.68 * exp(-95.0 * (z - 0.26) * (z - 0.26)) * (1.0 - neck);
+    // A long studio strip reflected in the wet cheek and a pin light on the neck.
+    float soft = 0.015 + 0.85 / pixels;
+    float spot = smoothstep(0.06, 0.41, -n.y) * (1.0 - smoothstep(0.40, 0.74, neck));
+    spot *= smoothstep(0.2, 0.6, -n.x) * smoothstep(0.56, 0.74, length(D));
+    float band = abs(n.z - 0.60);
+    float arc = (1.0 - smoothstep(0.038, 0.038 + soft, band)) * spot;
+    float glint = 1.0 - smoothstep(0.022, 0.05 + soft, length(d - vec2(-0.096, -0.84 * height)));
+    float fresnel = 0.028 + 0.972 * pow(1.0 - n.z, 5.0);
+    v += vec3(1.0, 0.92, 0.86) * (arc * fresnel * 23.0 + glint * 0.85);
+    v += vec3(0.14, 0.033, 0.031) * spot * exp(-32.0 * band * band);
+    v += vec3(0.15, 0.039, 0.035) * smoothstep(0.82, 0.94, n.x) * exp(-94.0 * (z - 0.35) * (z - 0.35));
+    v *= mix(0.22, 1.0, smoothstep(0.0, max(1.15, pixels * 0.033), edge));
+    return mix(raw(P), pow(clamp(v, 0.0, 1.0), vec3(1.0 / 2.2)), cover);
+}
+
 void main() {
+    bool is_blood = strip.a > 1.5;
+    float is_light = is_blood ? (strip.a - 2.0) : strip.a;
     if (tint.a > 0.5) {
-        if (distance(P, shape.xy) > shape.z + 1.0) discard;
+        if (!is_blood && distance(P, shape.xy) > shape.z + 1.0) discard;
         O = vec4(raw(P), 1.0);
         return;
     }
     float r = shape.z, t = motion.w, heat = motion.z, seed = shape.w;
     vec2 D = (P - shape.xy) / r;
-    vec2 d = D * vec2(1.0 + motion.x * 0.5, 1.0 / (1.0 + motion.x));
+    if (is_blood) {
+        O = vec4(blood(D), 1.0);
+        return;
+    }
+    float stretch = abs(motion.x);
+    vec2 d = D * vec2(1.0 + stretch * 0.5, 1.0 / (1.0 + stretch));
     if (motion.y + heat > 0.0) {
         float a = atan(d.y, d.x);
         d /= 1.0 + motion.y * (0.6 * cos(2.0 * a + t * 15.0) + 0.4 * cos(3.0 * a - t * 19.0 + seed))
@@ -89,6 +165,6 @@ void main() {
     v += 0.15 * gather * gather * exp(-(q - 0.80) * (q - 0.80) / 0.020) * (0.35 + 1.5 * body);
     v = mix(v, 0.86 + 0.14 * (1.0 - exp((0.86 - v) / 0.14)), step(0.86, v));
     // On a light strip, light alone would not show where the bubble ends.
-    v = mix(v, body * 0.45, strip.a * 0.5 * smoothstep(1.0 - 2.2 / r, 1.0, q));
+    v = mix(v, body * 0.45, is_light * 0.5 * smoothstep(1.0 - 2.2 / r, 1.0, q));
     O = vec4(mix(raw(P), pow(clamp(v, 0.0, 1.0), vec3(1.0 / 2.2)), cover), 1.0);
 }

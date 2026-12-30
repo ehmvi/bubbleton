@@ -33,7 +33,9 @@ const LUFS_UNIT_PT: f32 = 8.75;
 
 /// Meter colour below -6 dB: neutral, because colours name the sources.
 fn meter_colour(t: &crate::model::Theme) -> Color32 {
-    if is_light(t) {
+    if t.fader.is_blood() {
+        Color32::from_rgb(208, 194, 190)
+    } else if is_light(t) {
         Color32::from_rgb(122, 106, 148)
     } else {
         Color32::from_rgb(207, 196, 230)
@@ -1312,10 +1314,23 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
         let at = pos2(g.cx - BUBBLE_R - 2.5, y);
         p.text(at, Align2::RIGHT_CENTER, db.abs(), mono(7.5), col(ink));
     }
-    // Rail: the source's colour below the bubble. It stops short of the value.
+    // Rail: the source's colour below the bubble. It stops short of the value. A blood drop
+    // hangs from a dark iron rail and leaves a rich crimson streak below it.
+    let blood = t.fader.is_blood();
     let gap = BUBBLE_R * if on { 1.0 } else { 0.9 };
+    let (above, below) = if blood && on {
+        (BUBBLE_R * 1.15, BUBBLE_R * 0.98)
+    } else {
+        (gap, gap)
+    };
     let grey = mix(t.off, t.dim, 0.15);
-    for (from, to, colour) in [(g.top, y - gap, grey), (y + gap, g.fb, if on { source } else { grey })] {
+    let upper = if blood && on { mix(t.off, t.dim, 0.22) } else { grey };
+    let lower = if on {
+        if blood { bubble::blood_colour(source) } else { source }
+    } else {
+        grey
+    };
+    for (from, to, colour) in [(g.top, y - above, upper), (y + below, g.fb, lower)] {
         if to > from {
             p.vline(g.cx, from..=to, Stroke::new(3.0, col(colour)));
         }

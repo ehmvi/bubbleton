@@ -77,6 +77,7 @@ fn mapping(text: &str) -> Option<Theme> {
         solo: get("ChosenPreListen").unwrap_or(orange),
         map: get("LearnMidi").unwrap_or(cyan),
         scanlines: 0,
+        fader: crate::model::FaderStyle::Bubble,
     })
 }
 
