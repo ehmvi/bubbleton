@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
 - **Blood theme.** Pick **Blood** in Preferences → Appearance for pitch-obsidian surfaces,
   arterial crimson accents, and viscous pendant blood-drop faders that stretch, splatter with
   rail drips on mute, and coalesce on return.
