@@ -70,7 +70,7 @@ tar -xzf bubbleton-0.5.6-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 
 - Mix audio, MIDI instruments, groups, and return buses with sends, solo/mute, and peak/LUFS meters.
 - Load CLAP, VST3 and VST2 plugins with their native editors, and build parallel Audio Effect Racks you can save as `.bubbletonrack` files.
-- Shape sound with the built-in RL-EQ equalizer (up to 100 bands, dynamic and linear-phase modes) and the RL-2A leveling compressor.
+- Shape sound with the built-in RL-EQ equalizer (up to 100 bands, dynamic and linear-phase modes), the RL-2A leveling compressor, and the RL-8 fast compressor.
 - Clean up inputs with RL-Clear, Voice Cleaner and Adaptive Gate (with noise learning), and use the Strobe Tuner, WAV IR Loader & Capture, Limiter, and Utility devices.
 - Sidechain from any track, group, return, or clean input.
 - On Linux, pick a running program under **Audio From** or **Audio To** to mix it or let it record a strip.
