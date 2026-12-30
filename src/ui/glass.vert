@@ -1,8 +1,8 @@
 in vec2 a_pos;
 in vec4 a_shape;  // centre, radius, seed
-in vec4 a_motion; // stretch, wobble, heat, phase
+in vec4 a_motion; // signed stretch (positive down), wobble, heat, phase
 in vec4 a_tint;   // colour, 1 when the cell already holds the finished picture
-in vec4 a_strip;  // colour of the strip, 1 on a light strip
+in vec4 a_strip;  // colour of the strip, flags: 1 for light, 2 for blood
 in vec4 a_cell;   // from pixels of the screen to pixels of the texture, then unused
 in vec4 a_reach;  // the part of the screen the cell holds
 in vec4 a_part0;  // Main: a colour it hears, and its share

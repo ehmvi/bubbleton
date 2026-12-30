@@ -33,7 +33,9 @@ const LUFS_UNIT_PT: f32 = 8.75;
 
 /// Meter colour below -6 dB: neutral, because colours name the sources.
 fn meter_colour(t: &crate::model::Theme) -> Color32 {
-    if is_light(t) {
+    if t.fader.is_blood() {
+        Color32::from_rgb(196, 162, 164)
+    } else if is_light(t) {
         Color32::from_rgb(122, 106, 148)
     } else {
         Color32::from_rgb(207, 196, 230)
@@ -763,9 +765,13 @@ fn header_name_width(g: &Geo, kind: Kind) -> f32 {
 }
 
 fn draw_header(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo) {
-    let ink = col(theme().text);
+    let t = theme();
+    let ink = col(t.text);
     let (sid, kind) = (app.chans[i].s.id, app.chans[i].s.kind);
     let hp = ui.painter().clone();
+    if t.fader.is_blood() && app.sel.contains(&i) {
+        hp.hline(g.x0..=g.x1, g.y0 + 1.0, Stroke::new(2.0, col(t.cyan)));
+    }
     let resp = ui.interact(g.header, Id::unique(("strip", sid, "hdr")), Sense::click_and_drag());
     if super::browser::drag_pointer(ui, g.header).is_some() {
         hp.rect_stroke(g.header, 0.0, Stroke::new(2.0, col(theme().orange)), StrokeKind::Inside);
@@ -1293,10 +1299,16 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
     let source = source_colour(app, i);
 
     // Scale. Its lines pass under the bubble, which bends them.
+    let blood = t.fader.is_blood();
     let bubble_y = y;
     for (db, y) in scale_marks(g) {
         let (line, ink) = if db == 0 {
-            (mix(t.off, t.dim, 0.45), t.text)
+            let zero = if blood {
+                mix(t.off, t.cyan, 0.58)
+            } else {
+                mix(t.off, t.dim, 0.45)
+            };
+            (zero, t.text)
         } else {
             (t.off, t.dim)
         };
@@ -1312,12 +1324,32 @@ fn draw_fader(app: &mut App, ui: &mut egui::Ui, i: usize, g: &Geo, edit: bool) {
         let at = pos2(g.cx - BUBBLE_R - 2.5, y);
         p.text(at, Align2::RIGHT_CENTER, db.abs(), mono(7.5), col(ink));
     }
-    // Rail: the source's colour below the bubble. It stops short of the value.
+    // Rail: the source's colour below the bubble. It stops short of the value. A blood drop
+    // hangs from a dark iron rail and leaves a layered wet crimson vein below it.
     let gap = BUBBLE_R * if on { 1.0 } else { 0.9 };
+    let (above, below) = if blood && on {
+        (BUBBLE_R * 1.24, BUBBLE_R * 0.99)
+    } else {
+        (gap, gap)
+    };
     let grey = mix(t.off, t.dim, 0.15);
-    for (from, to, colour) in [(g.top, y - gap, grey), (y + gap, g.fb, if on { source } else { grey })] {
-        if to > from {
-            p.vline(g.cx, from..=to, Stroke::new(3.0, col(colour)));
+    let upper = if blood && on { mix(t.off, t.dim, 0.18) } else { grey };
+    let lower = if on {
+        if blood { bubble::blood_colour(source) } else { source }
+    } else {
+        grey
+    };
+    if y - above > g.top {
+        p.vline(g.cx, g.top..=(y - above), Stroke::new(3.0, col(upper)));
+    }
+    if g.fb > y + below {
+        if blood && on {
+            let vein = mix([32, 2, 8], lower, 0.48);
+            let sheen = mix(lower, [255, 86, 108], 0.35);
+            p.vline(g.cx, (y + below)..=g.fb, Stroke::new(3.2, col(vein)));
+            p.vline(g.cx - 0.6, (y + below)..=g.fb, Stroke::new(1.1, col(sheen)));
+        } else {
+            p.vline(g.cx, (y + below)..=g.fb, Stroke::new(3.0, col(lower)));
         }
     }
     // Meter.

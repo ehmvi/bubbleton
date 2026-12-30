@@ -310,6 +310,27 @@ impl Target {
     }
 }
 
+/// Shape and behaviour of the fader handles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaderStyle {
+    /// Clear liquid-glass soap bubbles (default).
+    #[default]
+    Bubble,
+    /// Viscous crimson drops of blood.
+    BloodDrop,
+}
+
+impl FaderStyle {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Bubble
+    }
+
+    pub const fn is_blood(self) -> bool {
+        matches!(self, Self::BloodDrop)
+    }
+}
+
 /// UI colours as `[r, g, b]`. Written to `theme.json` as pretty JSON, 2-space indent.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(default)]
@@ -331,6 +352,9 @@ pub struct Theme {
     /// Scanline opacity. Bubbleton's themes and older files default to zero.
     #[serde(default)]
     pub scanlines: u8,
+    /// Fader handle style. Defaults to soap bubbles; omitted in JSON when default.
+    #[serde(default, skip_serializing_if = "FaderStyle::is_default")]
+    pub fader: FaderStyle,
 }
 
 impl Theme {
@@ -351,6 +375,7 @@ impl Theme {
         solo: [124, 149, 255],
         map: [124, 92, 230],
         scanlines: 0,
+        fader: FaderStyle::Bubble,
     };
 
     /// Bubbleton's own light theme.
@@ -370,6 +395,7 @@ impl Theme {
         solo: [111, 140, 255],
         map: [109, 73, 214],
         scanlines: 0,
+        fader: FaderStyle::Bubble,
     };
 
     /// Classic dark theme.
@@ -389,6 +415,7 @@ impl Theme {
         solo: [96, 168, 250],
         map: [94, 106, 210],
         scanlines: 0,
+        fader: FaderStyle::Bubble,
     };
 
     /// Classic light theme.
@@ -408,6 +435,7 @@ impl Theme {
         solo: [76, 152, 242],
         map: [84, 96, 206],
         scanlines: 0,
+        fader: FaderStyle::Bubble,
     };
 
     /// Cool dark theme.
@@ -427,6 +455,7 @@ impl Theme {
         solo: [104, 160, 255],
         map: [92, 104, 230],
         scanlines: 0,
+        fader: FaderStyle::Bubble,
     };
 
     /// Warm dark theme.
@@ -446,6 +475,27 @@ impl Theme {
         solo: [108, 166, 255],
         map: [92, 104, 230],
         scanlines: 0,
+        fader: FaderStyle::Bubble,
+    };
+
+    /// Dark obsidian and arterial crimson theme with blood-drop faders.
+    pub const BLOOD: Theme = Theme {
+        win_bg: [6, 5, 6],
+        strip_bg: [16, 11, 13],
+        strip_sel: [31, 12, 17],
+        panel: [11, 8, 9],
+        field: [4, 3, 4],
+        text: [237, 236, 231],
+        dim: [158, 146, 143],
+        teal: [128, 12, 30],
+        orange: [255, 48, 76],
+        amber: [255, 64, 87],
+        off: [57, 43, 47],
+        cyan: [232, 22, 53],
+        solo: [255, 117, 132],
+        map: [177, 13, 36],
+        scanlines: 0,
+        fader: FaderStyle::BloodDrop,
     };
 
     /// Fills the colours missing from a theme file, and the look of a session from before
@@ -913,6 +963,20 @@ mod tests {
             assert_eq!(theme.scanlines, 0);
             assert!(serde_json::to_string(&theme).unwrap().ends_with(r#","scanlines":0}"#));
         }
+    }
+
+    #[test]
+    fn blood_theme_round_trips_with_blood_drop_faders() {
+        let json = serde_json::to_string(&Theme::BLOOD).unwrap();
+        assert!(json.contains(r#""fader":"blood_drop""#), "{json}");
+        assert_eq!(serde_json::from_str::<Theme>(&json).unwrap(), Theme::BLOOD);
+        assert_eq!(Theme::BLOOD.fader, FaderStyle::BloodDrop);
+        assert!(Theme::BLOOD.fader.is_blood());
+
+        let old = r#"{"win_bg":[18,11,28],"scanlines":0}"#;
+        let parsed: Theme = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.fader, FaderStyle::Bubble);
+        assert!(parsed.fader.is_default());
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub struct Glass {
     /// What the glass may cover and refract.
     pub clip: Rect,
     pub radius: f32,
-    /// How much longer than wide.
+    /// Signed stretch, positive when moving down.
     pub stretch: f32,
     pub wobble: f32,
     pub heat: f32,
@@ -29,14 +29,13 @@ pub struct Glass {
     pub tint: [u8; 3],
     pub strip: [u8; 3],
     pub light: bool,
+    pub blood: bool,
     /// Colours mixed into the tint, with their shares.
     pub parts: [([u8; 3], f32); 3],
     /// Changes when anything drawn near the bubble does.
     pub behind: u64,
 }
 
-/// Half a cell: room for a stretched bubble and for what its edge pulls in.
-const REACH: f32 = 1.9 * R;
 /// Cells in one row of the texture.
 const COLUMNS: usize = 16;
 /// Floats of one vertex.
@@ -46,6 +45,11 @@ const ATTRIBUTES: [&str; 9] = [
 ];
 
 impl Glass {
+    /// Half a cell. The neck can reach 1.88 radii while the spring still overshoots on unmute.
+    fn reach(&self) -> f32 {
+        if self.blood { 2.75 * R } else { 1.9 * R }
+    }
+
     /// The shader's view of the bubble: `a_shape`, `a_motion`, `a_tint`, `a_strip` and the parts.
     fn floats(&self) -> [f32; 28] {
         let rgb = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
@@ -56,7 +60,7 @@ impl Glass {
             self.centre.y,
             self.radius,
             (self.id as f32 * 1.7) % std::f32::consts::TAU,
-            self.stretch.abs(),
+            self.stretch,
             self.wobble,
             self.heat,
             self.phase,
@@ -67,7 +71,7 @@ impl Glass {
             s[0],
             s[1],
             s[2],
-            f32::from(u8::from(self.light)),
+            2.0 * f32::from(u8::from(self.blood)) + f32::from(u8::from(self.light)),
         ]);
         for (o, (c, share)) in out[16..].as_chunks_mut::<4>().0.iter_mut().zip(self.parts) {
             o[..3].copy_from_slice(&rgb(c));
@@ -95,7 +99,7 @@ pub struct Painter(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     gpu: Option<Gpu>,
-    /// The shader does not run here: draw plain discs.
+    /// The shader does not run here: draw solid shapes.
     flat: bool,
 }
 
@@ -107,8 +111,34 @@ impl Painter {
         if self.0.lock().flat {
             for g in &frame {
                 let p = p.with_clip_rect(p.clip_rect().intersect(g.clip));
-                let rim = Stroke::new(1.0, Color32::from_white_alpha(120));
-                p.circle(g.centre, g.radius, col(g.tint).gamma_multiply(0.5), rim);
+                if g.blood {
+                    // The same rounded pinch as in glass.frag, sampled around a unit circle.
+                    let down = g.stretch.max(0.0);
+                    let up = (-g.stretch).max(0.0);
+                    let points: Vec<Pos2> = (0..48)
+                        .map(|i| {
+                            let (y, x) = (i as f32 * std::f32::consts::TAU / 48.0).sin_cos();
+                            let width = (1.0 - 0.25 * down) * (1.0 - 0.70 * (-y).max(0.0).powf(1.85));
+                            let height = if y < 0.0 { 1.40 + down - 0.45 * up } else { 1.05 + up };
+                            g.centre + g.radius * vec2(x * width, y * height)
+                        })
+                        .collect();
+                    let fill = col([82, 6, 19]);
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(g.centre, fill);
+                    for &pt in &points {
+                        mesh.colored_vertex(pt, fill);
+                    }
+                    let n = points.len() as u32;
+                    for i in 0..n {
+                        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+                    }
+                    p.add(egui::Shape::mesh(mesh));
+                    p.add(egui::Shape::closed_line(points, Stroke::new(1.0, col([145, 12, 31]))));
+                } else {
+                    let rim = Stroke::new(1.0, Color32::from_white_alpha(120));
+                    p.circle(g.centre, g.radius, col(g.tint).gamma_multiply(0.5), rim);
+                }
             }
             return;
         }
@@ -265,7 +295,8 @@ impl Gpu {
     }
 
     fn paint(&mut self, frame: &[Glass], screen: [u32; 2], ppp: f32) {
-        let side = (2.0 * REACH * ppp).ceil() as i32 + 2;
+        let reach = frame.iter().map(Glass::reach).fold(0.0, f32::max);
+        let side = (2.0 * reach * ppp).ceil() as i32 + 2;
         let cells = self.assign(frame, side);
         let rows = self.slots.len().div_ceil(COLUMNS);
         let gl = self.gl.clone();
@@ -355,8 +386,8 @@ impl Gpu {
 /// Which pixels around `g` its cell at `origin` holds, and the same area in points, half a pixel
 /// smaller so that the filter never reads the next cell. `None` when nothing is on the screen.
 fn cell_of(g: &Glass, origin: [i32; 2], side: i32, [w, h]: [i32; 2], ppp: f32) -> Option<(Copy, Rect)> {
-    let left = ((g.centre.x - REACH) * ppp).floor() as i32;
-    let top = ((g.centre.y - REACH) * ppp).floor() as i32;
+    let left = ((g.centre.x - g.reach()) * ppp).floor() as i32;
+    let top = ((g.centre.y - g.reach()) * ppp).floor() as i32;
     let px = |v: f32| (v * ppp).round() as i32;
     let x0 = left.max(px(g.clip.min.x)).max(0);
     let y0 = top.max(px(g.clip.min.y)).max(0);
@@ -379,7 +410,12 @@ fn cell_of(g: &Glass, origin: [i32; 2], side: i32, [w, h]: [i32; 2], ppp: f32) -
 fn push_quad(out: &mut Vec<f32>, g: &Glass, floats: &[f32; 28], shift: [f32; 2], reach: Rect) {
     let grow = 1.0 + g.wobble + 0.02 * g.heat;
     let half = vec2(g.radius * grow, g.radius * grow * (1.0 + g.stretch.abs())) + vec2(1.5, 1.5);
-    let q = Rect::from_center_size(g.centre, half * 2.0).intersect(g.clip);
+    let mut q = Rect::from_center_size(g.centre, half * 2.0);
+    if g.blood {
+        q.min.y -= 0.40 * g.radius * grow;
+        q.max.y += 0.05 * g.radius * grow;
+    }
+    let q = q.intersect(g.clip);
     if !q.is_positive() {
         return;
     }
@@ -416,8 +452,59 @@ mod tests {
             tint: [1, 2, 3],
             strip: [4, 5, 6],
             light: false,
+            blood: false,
             parts: [([0; 3], 0.0); 3],
             behind: 0,
+        }
+    }
+
+    #[test]
+    fn motion_keeps_its_direction_and_the_material_is_in_the_key() {
+        for light in [false, true] {
+            let mut g = Glass {
+                stretch: -0.34,
+                light,
+                ..glass()
+            };
+            let soap = g.floats();
+            assert_eq!(soap[4], -0.34);
+            assert_eq!(soap[15], f32::from(u8::from(light)));
+            g.blood = true;
+            let blood = g.floats();
+            assert_eq!(blood[4], -0.34);
+            assert_eq!(blood[15], soap[15] + 2.0);
+            assert_ne!(g.key(&soap, 1.0), g.key(&blood, 1.0));
+            g.stretch = 0.34;
+            assert_eq!(g.floats()[4], 0.34);
+        }
+    }
+
+    #[test]
+    fn the_quad_and_cell_hold_the_whole_drop() {
+        for stretch in [-0.36_f32, 0.0, 0.48] {
+            let g = Glass {
+                blood: true,
+                radius: 1.30 * R,
+                stretch,
+                wobble: 0.1,
+                heat: 1.0,
+                ..glass()
+            };
+            // Full spring overshoot, slosh and pulse, with room for antialiasing.
+            let down = stretch.max(0.0);
+            let up = (-stretch).max(0.0);
+            let top = g.centre.y - g.radius * (1.40 + down - 0.45 * up) * 1.072 - 0.65;
+            let bottom = g.centre.y + g.radius * (1.05 + up) * 1.072 + 0.65;
+            for ppp in [1.0, 1.25, 1.5, 2.0] {
+                let side = (2.0 * g.reach() * ppp).ceil() as i32 + 2;
+                let (_, reach) = cell_of(&g, [0; 2], side, [1100, 760], ppp).unwrap();
+                assert!(reach.top() <= top && reach.bottom() >= bottom);
+                let mut v = Vec::new();
+                push_quad(&mut v, &g, &g.floats(), [0.0; 2], reach);
+                let (vertices, _) = v.as_chunks::<STRIDE>();
+                assert!(vertices.iter().any(|vertex| vertex[1] <= top));
+                assert!(vertices.iter().any(|vertex| vertex[1] >= bottom));
+            }
         }
     }
 
@@ -441,7 +528,7 @@ mod tests {
     fn the_cell_holds_the_bubble_and_stays_on_the_screen() {
         for ppp in [1.0, 1.25, 1.5, 2.0] {
             let g = glass();
-            let side = (2.0 * REACH * ppp).ceil() as i32 + 2;
+            let side = (2.0 * g.reach() * ppp).ceil() as i32 + 2;
             let screen = [(1100.0 * ppp) as i32, (760.0 * ppp) as i32];
             let (copy, reach) = cell_of(&g, [side, 0], side, screen, ppp).unwrap();
             assert!(copy.size.iter().all(|s| *s <= side));

@@ -8,13 +8,14 @@ use std::sync::RwLock;
 static THEME: RwLock<Theme> = RwLock::new(Theme::DEFAULT);
 
 /// Built-in theme presets offered in Preferences.
-pub const PRESETS: [(&str, Theme); 6] = [
+pub const PRESETS: [(&str, Theme); 7] = [
     ("Night", Theme::NIGHT),
     ("Pearl", Theme::PEARL),
     ("Classic Dark", Theme::CLASSIC_DARK),
     ("Classic Light", Theme::CLASSIC_LIGHT),
     ("Cool Dark", Theme::COOL_DARK),
     ("Warm Dark", Theme::WARM_DARK),
+    ("Blood", Theme::BLOOD),
 ];
 
 /// Choose egui's base visuals from the panel colour.
@@ -316,6 +317,22 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     v.selection.bg_fill = col(t.teal);
     v.selection.stroke = Stroke::new(1.0, col(t.text));
     v.hyperlink_color = col(t.amber);
+    if t.fader.is_blood() {
+        let sharp = egui::CornerRadius::same(1);
+        for w in [
+            &mut v.widgets.noninteractive,
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            w.corner_radius = sharp;
+        }
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, col_a(t.cyan, 68));
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, col(t.cyan));
+        v.window_stroke = Stroke::new(1.0, col_a(t.cyan, 153));
+        v.window_corner_radius = egui::CornerRadius::same(2);
+    }
     v
 }
 
@@ -370,11 +387,17 @@ mod tests {
 
     #[test]
     fn panel_brightness_selects_base_visuals() {
-        for ((name, preset), light) in PRESETS.into_iter().zip([false, true, false, true, false, false]) {
+        for ((name, preset), light) in PRESETS.into_iter().zip([false, true, false, true, false, false, false]) {
             assert_eq!(preset_name(&preset), name);
             assert_eq!(is_light(&preset), light, "{name}");
             assert_eq!(visuals(&preset).dark_mode, !light, "{name}");
             assert_eq!(preset.scanlines, 0);
+            let expected = if name == "Blood" {
+                crate::model::FaderStyle::BloodDrop
+            } else {
+                crate::model::FaderStyle::Bubble
+            };
+            assert_eq!(preset.fader, expected, "{name}");
         }
         let with_panel = |panel| Theme {
             panel,
