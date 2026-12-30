@@ -13,7 +13,7 @@
 //! A display of a built-in device that moves with the sound without a rule fails a test below.
 use super::{App, compressor, leveler, panels, strip};
 use crate::builtin::{
-    compressor::Compressor, eq::Eq, gate::AdaptiveGate, ircapture, leveler::Leveler, voice::VoiceCleaner,
+    clear::Clear, compressor::Compressor, eq::Eq, gate::AdaptiveGate, ircapture, leveler::Leveler, voice::VoiceCleaner,
 };
 use crate::device::{self, DevKind, DeviceRef, Processor};
 use crate::engine::{EngineHandle, Meter};
@@ -72,6 +72,10 @@ fn display(dev: &DeviceRef) -> Option<Check> {
             Some(check(dev, move |d: &VoiceCleaner| {
                 panels::removing(d) != shown || d.learn_remaining_secs().is_some()
             }))
+        }
+        DevKind::Clear => {
+            let shown = panels::clear_removing(any.downcast_ref()?);
+            Some(check(dev, move |d: &Clear| panels::clear_removing(d) != shown))
         }
         DevKind::Gate => {
             let shown = any.downcast_ref::<AdaptiveGate>()?.gain_and_threshold();
@@ -274,7 +278,8 @@ mod tests {
     use crate::device::{Live, load};
     use crate::dsp::eq::Band;
     use crate::model::{
-        BUILTIN_2A, BUILTIN_8, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_TUNER, BUILTIN_VOICE, PluginDesc, Session,
+        BUILTIN_2A, BUILTIN_8, BUILTIN_CLEAR, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_TUNER, BUILTIN_VOICE, PluginDesc,
+        Session,
     };
     use crate::ui::frame::frame;
 
@@ -449,7 +454,14 @@ mod tests {
     #[test]
     fn no_rest_misses_a_change() {
         let (moved, rested) = follow(
-            &[BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A, BUILTIN_8],
+            &[
+                BUILTIN_VOICE,
+                BUILTIN_GATE,
+                BUILTIN_CLEAR,
+                BUILTIN_EQ,
+                BUILTIN_2A,
+                BUILTIN_8,
+            ],
             true,
             true,
         )
@@ -474,7 +486,14 @@ mod tests {
                 }
             }
         }
-        for name in [BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A, BUILTIN_8] {
+        for name in [
+            BUILTIN_VOICE,
+            BUILTIN_GATE,
+            BUILTIN_CLEAR,
+            BUILTIN_EQ,
+            BUILTIN_2A,
+            BUILTIN_8,
+        ] {
             assert!(moving.contains(&name), "the test does not move {name}");
         }
     }
@@ -574,6 +593,7 @@ mod tests {
         for (name, level) in [
             (BUILTIN_VOICE, 1e-3),
             (BUILTIN_GATE, 1e-3),
+            (BUILTIN_CLEAR, 1e-2),
             (BUILTIN_2A, 0.5),
             (BUILTIN_8, 0.5),
         ] {

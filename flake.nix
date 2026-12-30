@@ -45,6 +45,7 @@
             postInstall = if linux then ''
               install -Dm644 packaging/bubbleton.desktop $out/share/applications/bubbleton.desktop
               install -Dm644 assets/fonts/LICENSE.md $out/share/doc/bubbleton/SourceSans3-LICENSE.md
+              install -Dm644 assets/RNNOISE-LICENSE.txt $out/share/doc/bubbleton/RNNOISE-LICENSE.txt
               for n in 16 22 24 32 48 64 128 256; do
                 install -Dm644 packaging/icons/$n.png $out/share/icons/hicolor/''${n}x$n/apps/bubbleton.png
               done
