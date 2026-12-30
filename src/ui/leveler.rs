@@ -382,7 +382,7 @@ pub(super) const SEGMENT_MIN_H: f32 = 18.0;
 const DIGIT_EM: f32 = 0.75;
 
 // Seven strokes in clockwise order from the top, then the middle bar.
-fn digits(p: &Painter, centre: Pos2, text: &str, h: f32, color: Color32) {
+pub(super) fn digits(p: &Painter, centre: Pos2, text: &str, h: f32, color: Color32) {
     if h < SEGMENT_MIN_H {
         p.text(centre, Align2::CENTER_CENTER, text, mono(h / DIGIT_EM), color);
         return;

@@ -22,6 +22,8 @@ pub const RACK_NAME: &str = "Audio Effect Rack";
 pub const BUILTIN_EQ: &str = "builtin:eq";
 /// Tube-style leveling compressor.
 pub const BUILTIN_2A: &str = "builtin:2a";
+/// Fast punchy compressor with eight ratios and harmonic distortion.
+pub const BUILTIN_8: &str = "builtin:8";
 pub const BUILTIN_LIMITER: &str = "builtin:limiter";
 pub const BUILTIN_UTILITY: &str = "builtin:utility";
 pub const BUILTIN_GATE: &str = "builtin:gate";
@@ -34,6 +36,7 @@ pub const BUILTIN_TUNER: &str = "builtin:tuner";
 pub const BUILTINS: &[(&str, &str)] = &[
     (BUILTIN_EQ, "RL-EQ"),
     (BUILTIN_2A, "RL-2A"),
+    (BUILTIN_8, "RL-8"),
     (BUILTIN_LIMITER, "Limiter"),
     (BUILTIN_UTILITY, "Utility"),
     (BUILTIN_GATE, "Adaptive Gate"),

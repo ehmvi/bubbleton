@@ -37,6 +37,7 @@ const HINT_CAPTURE: &str = "Use two: IR Capture, then the plugin to copy, then I
 #[derive(Default)]
 pub struct State {
     pub(super) levelers: super::device_windows::Windows<()>,
+    pub(super) compressors: super::device_windows::Windows<()>,
     pub(super) eqs: super::device_windows::Windows<super::eq::Editor>,
     /// Per-gate trigger level in dB and last display time.
     triggers: std::collections::HashMap<usize, (f32, f64)>,
@@ -58,6 +59,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, dev: &DeviceRef,
     poll_dialog(app, ui);
     if dev.kind == DevKind::Leveler {
         app.dirty |= super::leveler::dashboard(ui, rect, dev);
+        return;
+    }
+    if dev.kind == DevKind::Compressor {
+        app.dirty |= super::compressor::dashboard(ui, rect, dev);
         return;
     }
     let base = ui.scope_id().with(("panel", Arc::as_ptr(dev) as *const () as usize));
@@ -438,6 +443,7 @@ impl State {
         match dev.kind {
             DevKind::Eq => self.eqs.open(ctx, dev),
             DevKind::Leveler => self.levelers.open(ctx, dev),
+            DevKind::Compressor => self.compressors.open(ctx, dev),
             _ => return false,
         }
         true

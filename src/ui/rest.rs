@@ -11,8 +11,10 @@
 //! Nothing here can be forgotten quietly: a new field of [`App`], of its state, of the engine's
 //! handle or of the meters, and a new kind of device, do not compile until their rule is written.
 //! A display of a built-in device that moves with the sound without a rule fails a test below.
-use super::{App, leveler, panels, strip};
-use crate::builtin::{eq::Eq, gate::AdaptiveGate, ircapture, leveler::Leveler, voice::VoiceCleaner};
+use super::{App, compressor, leveler, panels, strip};
+use crate::builtin::{
+    compressor::Compressor, eq::Eq, gate::AdaptiveGate, ircapture, leveler::Leveler, voice::VoiceCleaner,
+};
 use crate::device::{self, DevKind, DeviceRef, Processor};
 use crate::engine::{EngineHandle, Meter};
 use crate::shell::Rest;
@@ -60,6 +62,10 @@ fn display(dev: &DeviceRef) -> Option<Check> {
         DevKind::Leveler => {
             let shown = leveler::reading(any.downcast_ref()?);
             Some(check(dev, move |d: &Leveler| leveler::reading(d) != shown))
+        }
+        DevKind::Compressor => {
+            let shown = compressor::reading(any.downcast_ref()?);
+            Some(check(dev, move |d: &Compressor| compressor::reading(d) != shown))
         }
         DevKind::Voice => {
             let shown = panels::removing(any.downcast_ref()?);
@@ -267,7 +273,9 @@ mod tests {
     use super::*;
     use crate::device::{Live, load};
     use crate::dsp::eq::Band;
-    use crate::model::{BUILTIN_2A, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_TUNER, BUILTIN_VOICE, PluginDesc, Session};
+    use crate::model::{
+        BUILTIN_2A, BUILTIN_8, BUILTIN_EQ, BUILTIN_GATE, BUILTIN_TUNER, BUILTIN_VOICE, PluginDesc, Session,
+    };
     use crate::ui::frame::frame;
 
     type Picture = Vec<egui::epaint::ClippedShape>;
@@ -440,7 +448,12 @@ mod tests {
 
     #[test]
     fn no_rest_misses_a_change() {
-        let (moved, rested) = follow(&[BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A], true, true).unwrap();
+        let (moved, rested) = follow(
+            &[BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A, BUILTIN_8],
+            true,
+            true,
+        )
+        .unwrap();
         assert!(moved && rested > 50, "{rested}");
     }
 
@@ -461,7 +474,7 @@ mod tests {
                 }
             }
         }
-        for name in [BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A] {
+        for name in [BUILTIN_VOICE, BUILTIN_GATE, BUILTIN_EQ, BUILTIN_2A, BUILTIN_8] {
             assert!(moving.contains(&name), "the test does not move {name}");
         }
     }
@@ -558,7 +571,12 @@ mod tests {
     #[test]
     fn device_displays_end_the_rest() {
         // Voice shows what it takes away, which is nothing of a loud sound.
-        for (name, level) in [(BUILTIN_VOICE, 1e-3), (BUILTIN_GATE, 1e-3), (BUILTIN_2A, 0.5)] {
+        for (name, level) in [
+            (BUILTIN_VOICE, 1e-3),
+            (BUILTIN_GATE, 1e-3),
+            (BUILTIN_2A, 0.5),
+            (BUILTIN_8, 0.5),
+        ] {
             let mut w = Window::new(&[name]);
             let (_, rest) = w.settle();
             assert!(!(rest.stirred)(), "{name}");
