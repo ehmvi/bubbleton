@@ -1312,6 +1312,9 @@ impl Drop for Backend {
 }
 
 #[cfg(test)]
+pub(crate) use tests::require_private_pipewire;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1433,8 +1436,79 @@ mod tests {
         assert!(v.is_empty() && v.capacity() == 8);
     }
 
-    // ----- Server tests: run explicitly (`--ignored --test-threads=1`). They only ever output
-    // silence (empty engine) and connect only what `start` connects.
+    // ----- Server tests: run explicitly (`--ignored --test-threads=1`) against a private
+    // PipeWire server (`tools/private-pipewire.sh`). Each test refuses to run otherwise, so it
+    // can never connect to the user's real audio server.
+
+    fn is_private_path(p: &str) -> bool {
+        let path = std::path::Path::new(p);
+        path.is_absolute()
+            && !path.starts_with("/run/user")
+            && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            && !std::fs::canonicalize(path).is_ok_and(|real| real.starts_with("/run/user"))
+    }
+
+    fn check_private_pipewire(
+        remote: Option<&str>,
+        xdg_runtime: Option<&str>,
+        pw_runtime: Option<&str>,
+    ) -> Result<(), String> {
+        let remote = remote.filter(|s| !s.is_empty()).ok_or_else(|| {
+            "PIPEWIRE_REMOTE must name a private PipeWire socket (start one with tools/private-pipewire.sh)".to_string()
+        })?;
+        if !is_private_path(remote) {
+            return Err(format!(
+                "PIPEWIRE_REMOTE must name a private socket outside /run/user, got {remote:?}"
+            ));
+        }
+        let rt = xdg_runtime
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "XDG_RUNTIME_DIR must name the private PipeWire runtime directory".to_string())?;
+        if !is_private_path(rt) {
+            return Err(format!(
+                "XDG_RUNTIME_DIR must be private (outside /run/user), got {rt:?}"
+            ));
+        }
+        if let Some(pw_rt) = pw_runtime.filter(|s| !s.is_empty())
+            && !is_private_path(pw_rt)
+        {
+            return Err(format!(
+                "PIPEWIRE_RUNTIME_DIR must be unset or private (outside /run/user), got {pw_rt:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Panics unless the environment points at a private PipeWire server, never the desktop one.
+    pub(crate) fn require_private_pipewire() {
+        let remote = std::env::var("PIPEWIRE_REMOTE").ok();
+        let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+        let pw_runtime = std::env::var("PIPEWIRE_RUNTIME_DIR").ok();
+        if let Err(reason) = check_private_pipewire(remote.as_deref(), xdg_runtime.as_deref(), pw_runtime.as_deref()) {
+            panic!("{reason}");
+        }
+    }
+
+    #[test]
+    fn private_pipewire_guard_rejects_desktop_env() {
+        assert!(check_private_pipewire(None, Some("/tmp/pw/rt"), None).is_err());
+        assert!(check_private_pipewire(Some("none"), Some("/tmp/pw/rt"), None).is_err());
+        assert!(check_private_pipewire(Some("pipewire-0"), Some("/tmp/pw/rt"), None).is_err());
+        assert!(check_private_pipewire(Some("/run/user/1000/pipewire-0"), Some("/tmp/pw/rt"), None).is_err());
+        assert!(check_private_pipewire(Some("/tmp/../run/user/1000/pipewire-0"), Some("/tmp/pw/rt"), None).is_err());
+        assert!(check_private_pipewire(Some("/tmp/pw/rt/pipewire-0"), None, None).is_err());
+        assert!(check_private_pipewire(Some("/tmp/pw/rt/pipewire-0"), Some("/run/user/1000"), None).is_err());
+        assert!(
+            check_private_pipewire(
+                Some("/tmp/pw/rt/pipewire-0"),
+                Some("/tmp/pw/rt"),
+                Some("/run/user/1000")
+            )
+            .is_err()
+        );
+        assert!(check_private_pipewire(Some("/tmp/pw/rt/pipewire-0"), Some("/tmp/pw/rt"), None).is_ok());
+        assert!(check_private_pipewire(Some("/tmp/pw/rt/pipewire-0"), Some("/tmp/pw/rt"), Some("/tmp/pw/rt")).is_ok());
+    }
 
     fn test_cfg() -> AudioCfg {
         // sr 0 and block 0: leave the running graph's rate and quantum alone.
@@ -1461,8 +1535,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "needs a private PipeWire server"]
     fn server_lists() {
+        require_private_pipewire();
         let a = devices(true);
         let b = devices(true);
         assert_eq!(a, b, "order must be stable");
@@ -1475,8 +1550,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "needs a private PipeWire server"]
     fn server_backend_lifecycle() {
+        require_private_pipewire();
         let caps = devices(true);
         let mut cfg = test_cfg();
         if let Some(d) = caps.first() {
@@ -1581,8 +1657,9 @@ mod tests {
     /// The ports of a client that does not run are hidden: a start waits for them, but not for a
     /// client that does not exist.
     #[test]
-    #[ignore]
+    #[ignore = "needs a private PipeWire server"]
     fn server_hidden_ports_are_waited_for() {
+        require_private_pipewire();
         let open = |name| Client::new(name, ClientOptions::NO_START_SERVER).expect("server").0;
         let (c, idle) = (open("Bubbleton-test"), open("Idle"));
         let _port = idle.register_port("out", Physical).expect("port");
@@ -1607,8 +1684,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "needs a private PipeWire server"]
     fn server_missing_output_falls_back() {
+        require_private_pipewire();
         let mut cfg = test_cfg();
         cfg.wasapi_out = "No Such Device".into();
         let mut b = Backend::start(&cfg, EngineHandle::new(), Shared::new()).expect("falls back");

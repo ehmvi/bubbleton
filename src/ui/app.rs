@@ -4146,9 +4146,10 @@ mod tests {
     /// main ports, strips naming another device get an extra group, and a device that appears
     /// later reaches its strip through `devices_changed` and `tick`.
     #[test]
-    #[ignore]
+    #[ignore = "needs a private PipeWire server"]
     #[cfg(target_os = "linux")]
     fn server_fallback_output_and_late_device() {
+        crate::audio::require_private_pipewire();
         let playback = crate::audio::devices(false);
         assert!(playback.len() >= 2, "two playback devices expected: {playback:?}");
         let (mut app, dir) = temp_app("server");
@@ -4195,9 +4196,10 @@ mod tests {
     /// server goes, the server is back with the devices that played. No tick finds anything
     /// before its wake.
     #[test]
-    #[ignore]
+    #[ignore = "needs a private PipeWire server"]
     #[cfg(target_os = "linux")]
     fn server_events_wake_a_hidden_mixer() {
+        crate::audio::require_private_pipewire();
         fn wait(what: &str, mut on: impl FnMut() -> bool) {
             let t0 = Instant::now();
             while !on() {
@@ -4207,11 +4209,6 @@ mod tests {
         }
         let woken = |what: &str| wait(what, crate::shell::take_wake);
         let dir = std::env::var("PW_DIR").expect("PW_DIR = the private-pipewire.sh folder");
-        let remote = std::env::var("PIPEWIRE_REMOTE").unwrap_or_default();
-        assert!(
-            remote.starts_with('/') && !remote.starts_with("/run/user/"),
-            "{remote:?}"
-        );
         let server = |cmd: &str| {
             let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/private-pipewire.sh");
             let done = std::process::Command::new(script).args([cmd, &dir]).output();
