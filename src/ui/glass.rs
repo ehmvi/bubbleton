@@ -113,13 +113,14 @@ impl Painter {
                 let p = p.with_clip_rect(p.clip_rect().intersect(g.clip));
                 if g.blood {
                     // The same rounded pinch as in glass.frag, sampled around a unit circle.
-                    let down = g.stretch.max(0.0);
-                    let up = (-g.stretch).max(0.0);
+                    let sx = 1.0 - 0.09 * g.stretch.abs();
+                    let up = 1.40 + g.stretch * if g.stretch > 0.0 { 0.77 } else { 0.52 };
+                    let down = 1.0 + (-g.stretch).max(0.0) * 0.56;
                     let points: Vec<Pos2> = (0..48)
                         .map(|i| {
                             let (y, x) = (i as f32 * std::f32::consts::TAU / 48.0).sin_cos();
-                            let width = (1.0 - 0.25 * down) * (1.0 - 0.70 * (-y).max(0.0).powf(1.85));
-                            let height = if y < 0.0 { 1.40 + down - 0.45 * up } else { 1.05 + up };
+                            let width = sx * (1.0 - 0.70 * (-y).max(0.0).powf(1.85));
+                            let height = if y < 0.0 { up } else { down };
                             g.centre + g.radius * vec2(x * width, y * height)
                         })
                         .collect();
@@ -491,10 +492,10 @@ mod tests {
                 ..glass()
             };
             // Full spring overshoot, slosh and pulse, with room for antialiasing.
-            let down = stretch.max(0.0);
-            let up = (-stretch).max(0.0);
-            let top = g.centre.y - g.radius * (1.40 + down - 0.45 * up) * 1.072 - 0.65;
-            let bottom = g.centre.y + g.radius * (1.05 + up) * 1.072 + 0.65;
+            let up = 1.40 + stretch * if stretch > 0.0 { 0.77 } else { 0.52 };
+            let down = 1.0 + (-stretch).max(0.0) * 0.56;
+            let top = g.centre.y - g.radius * up * 1.072 - 0.65;
+            let bottom = g.centre.y + g.radius * down * 1.072 + 0.65;
             for ppp in [1.0, 1.25, 1.5, 2.0] {
                 let side = (2.0 * g.reach() * ppp).ceil() as i32 + 2;
                 let (_, reach) = cell_of(&g, [0; 2], side, [1100, 760], ppp).unwrap();

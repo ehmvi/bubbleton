@@ -596,7 +596,7 @@ fn teardrop(c: Pos2) -> Vec<Pos2> {
         .map(|i| {
             let (y, x) = (i as f32 * TAU / N as f32).sin_cos();
             let neck = 1.0 - 0.70 * (-y).max(0.0).powf(1.85);
-            let height = if y < 0.0 { 1.40 } else { 1.05 };
+            let height = if y < 0.0 { 1.40 } else { 1.0 };
             c + r * vec2(x * neck, y * height)
         })
         .collect()
