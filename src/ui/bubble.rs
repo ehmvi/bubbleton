@@ -237,24 +237,31 @@ impl Burst {
             Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], (a.clamp(0.0, 1.0) * 255.0) as u8)
         };
 
-        // Impact blot: an organic multi-lobe stain expanding fast, then soaking in.
-        let blot = (self.t / (Self::BLOOD_LIFE * 0.5)).min(1.0);
+        // Impact blot: dark dried outer ring, bright arterial core and sharp radial spray spikes.
+        let blot = (self.t / (Self::BLOOD_LIFE * 0.48)).min(1.0);
         let blot_a = 1.0 - blot;
         if blot_a > 0.0 {
-            let spread = R * (0.34 + 0.78 * blot);
-            p.circle_filled(c, R * (0.52 + 0.26 * blot), rgba([164, 11, 32], blot_a * 0.78));
-            const LOBES: usize = 8;
-            for i in 0..LOBES {
-                let a = i as f32 / LOBES as f32 * TAU + (random() - 0.5) * 0.55;
-                let reach = spread * (0.82 + random() * 0.36);
-                let lobe = R * (0.17 + random() * 0.19) * (1.0 - 0.55 * blot);
-                let at = c + egui::Vec2::angled(a) * reach;
-                p.circle_filled(at, lobe, rgba(crimson(random()), blot_a * 0.68));
+            let spread = R * (0.36 + 0.88 * blot);
+            p.circle_filled(c, R * (0.56 + 0.28 * blot), rgba([92, 5, 18], blot_a * 0.84));
+            p.circle_filled(c, R * (0.38 + 0.18 * blot), rgba([204, 18, 42], blot_a * 0.72));
+            const SPIKES: usize = 8;
+            for i in 0..SPIKES {
+                let a = i as f32 / SPIKES as f32 * TAU + (random() - 0.5) * 0.6;
+                let dir = egui::Vec2::angled(a);
+                let reach = spread * (0.95 + random() * 0.65);
+                let tip = c + dir * reach;
+                let w = (2.4 - 1.5 * blot).max(0.6);
+                p.line_segment(
+                    [c + dir * (R * 0.25), tip],
+                    Stroke::new(w, rgba(crimson(random()), blot_a * 0.82)),
+                );
+                let lobe = R * (0.11 + random() * 0.14) * (1.0 - 0.55 * blot);
+                p.circle_filled(tip, lobe, rgba([132, 8, 26], blot_a * 0.75));
             }
         }
 
-        // Viscous rail drips: slow, heavy beads that leave a thinning wet trail.
-        const DRIPS: usize = 3;
+        // Viscous rail drips: slow, uneven beads leaving a thinning dark-crimson vein trail.
+        const DRIPS: usize = 4;
         for i in 0..DRIPS {
             let offset = (random() * 2.0 - 1.0) * 2.5;
             let delay = random() * 0.09 + i as f32 * 0.025;
@@ -537,7 +544,9 @@ pub fn paint_ring(p: &egui::Painter, c: Pos2, colour: Color32, strip: [u8; 3]) {
     if t.fader.is_blood() {
         let outline = teardrop(c);
         fill_fan(p, c, &outline, col(strip));
-        let ash = col(mix(t.dim, t.cyan, 0.45));
+        let ash = col(mix(t.dim, t.cyan, 0.58));
+        // A tiny dried bead where the pinched stem met the rail.
+        p.circle_filled(c + vec2(0.0, -R * 0.9 * 1.40), 1.6, col(mix(t.off, t.cyan, 0.7)));
         const DASH: f32 = 4.6;
         const GAP: f32 = 3.1;
         let mut drawing = true;
@@ -578,16 +587,16 @@ pub fn paint_ring(p: &egui::Painter, c: Pos2, colour: Color32, strip: [u8; 3]) {
     }
 }
 
-/// Closed outline of a blood drop matching `glass.frag`: bulbous lower belly with a smooth
-/// rounded pinch at the top.
+/// Closed outline of a blood drop matching `glass.frag`: heavy lower belly tapering into a taut
+/// clinging stem at the top.
 fn teardrop(c: Pos2) -> Vec<Pos2> {
     const N: usize = 48;
     let r = R * 0.9;
     (0..N)
         .map(|i| {
             let (y, x) = (i as f32 * TAU / N as f32).sin_cos();
-            let neck = 1.0 - 0.63 * y.min(0.0).powi(2);
-            let height = if y < 0.0 { 1.32 } else { 1.04 };
+            let neck = 1.0 - 0.70 * (-y).max(0.0).powf(1.85);
+            let height = if y < 0.0 { 1.40 } else { 1.05 };
             c + r * vec2(x * neck, y * height)
         })
         .collect()

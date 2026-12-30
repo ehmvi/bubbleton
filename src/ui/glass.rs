@@ -45,9 +45,9 @@ const ATTRIBUTES: [&str; 9] = [
 ];
 
 impl Glass {
-    /// Half a cell. The neck can reach 1.80 radii while the spring still overshoots on unmute.
+    /// Half a cell. The neck can reach 1.88 radii while the spring still overshoots on unmute.
     fn reach(&self) -> f32 {
-        if self.blood { 2.65 * R } else { 1.9 * R }
+        if self.blood { 2.75 * R } else { 1.9 * R }
     }
 
     /// The shader's view of the bubble: `a_shape`, `a_motion`, `a_tint`, `a_strip` and the parts.
@@ -113,12 +113,14 @@ impl Painter {
                 let p = p.with_clip_rect(p.clip_rect().intersect(g.clip));
                 if g.blood {
                     // The same rounded pinch as in glass.frag, sampled around a unit circle.
+                    let down = g.stretch.max(0.0);
+                    let up = (-g.stretch).max(0.0);
                     let points: Vec<Pos2> = (0..48)
                         .map(|i| {
                             let (y, x) = (i as f32 * std::f32::consts::TAU / 48.0).sin_cos();
-                            let neck = 1.0 - 0.63 * y.min(0.0).powi(2);
-                            let height = if y < 0.0 { 1.32 } else { 1.04 };
-                            g.centre + g.radius * vec2(x * neck, y * height)
+                            let width = (1.0 - 0.25 * down) * (1.0 - 0.70 * (-y).max(0.0).powf(1.85));
+                            let height = if y < 0.0 { 1.40 + down - 0.45 * up } else { 1.05 + up };
+                            g.centre + g.radius * vec2(x * width, y * height)
                         })
                         .collect();
                     let fill = col([82, 6, 19]);
@@ -410,8 +412,8 @@ fn push_quad(out: &mut Vec<f32>, g: &Glass, floats: &[f32; 28], shift: [f32; 2],
     let half = vec2(g.radius * grow, g.radius * grow * (1.0 + g.stretch.abs())) + vec2(1.5, 1.5);
     let mut q = Rect::from_center_size(g.centre, half * 2.0);
     if g.blood {
-        q.min.y -= 0.32 * g.radius * grow;
-        q.max.y += 0.04 * g.radius * grow;
+        q.min.y -= 0.40 * g.radius * grow;
+        q.max.y += 0.05 * g.radius * grow;
     }
     let q = q.intersect(g.clip);
     if !q.is_positive() {
@@ -489,8 +491,10 @@ mod tests {
                 ..glass()
             };
             // Full spring overshoot, slosh and pulse, with room for antialiasing.
-            let top = g.centre.y - g.radius * (1.32 + stretch.max(0.0)) * 1.072 - 0.5;
-            let bottom = g.centre.y + g.radius * (1.04 - stretch.min(0.0)) * 1.072 + 0.5;
+            let down = stretch.max(0.0);
+            let up = (-stretch).max(0.0);
+            let top = g.centre.y - g.radius * (1.40 + down - 0.45 * up) * 1.072 - 0.65;
+            let bottom = g.centre.y + g.radius * (1.05 + up) * 1.072 + 0.65;
             for ppp in [1.0, 1.25, 1.5, 2.0] {
                 let side = (2.0 * g.reach() * ppp).ceil() as i32 + 2;
                 let (_, reach) = cell_of(&g, [0; 2], side, [1100, 760], ppp).unwrap();

@@ -317,6 +317,22 @@ pub fn visuals(t: &Theme) -> egui::Visuals {
     v.selection.bg_fill = col(t.teal);
     v.selection.stroke = Stroke::new(1.0, col(t.text));
     v.hyperlink_color = col(t.amber);
+    if t.fader.is_blood() {
+        let sharp = egui::CornerRadius::same(1);
+        for w in [
+            &mut v.widgets.noninteractive,
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            w.corner_radius = sharp;
+        }
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, col_a(t.cyan, 68));
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, col(t.cyan));
+        v.window_stroke = Stroke::new(1.0, col_a(t.cyan, 153));
+        v.window_corner_radius = egui::CornerRadius::same(2);
+    }
     v
 }
 

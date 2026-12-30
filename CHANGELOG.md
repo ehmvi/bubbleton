@@ -6,6 +6,12 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Blood** theme in Preferences → Appearance: obsidian surfaces, razor-sharp arterial crimson
+  accents, and viscous pendant blood-drop faders with procedural hemoglobin marbling, directional
+  stretch, mute splatter with rail drips, and dashed teardrop muted outlines.
+
 ## [0.6.0] - 2026-12-30
 
 - **RL-Clear.** Reduce background noise on a microphone track with one Amount control, 10 ms of

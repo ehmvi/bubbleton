@@ -52,9 +52,9 @@ vec3 blood(vec2 D) {
         float ripple = 0.008 * heat * sin(4.0 * a - 6.0 * t + seed);
         d /= 1.0 + motion.y * slosh + ripple + 0.008 * pulse;
     }
-    float height = d.y < 0.0 ? 1.32 + down - 0.45 * up : 1.04 + up;
+    float height = d.y < 0.0 ? 1.40 + down - 0.45 * up : 1.05 + up;
     float y = d.y / height, neck = clamp(-y, 0.0, 1.0);
-    float width = (1.0 - 0.24 * down) * (1.0 - 0.63 * neck * neck);
+    float width = (1.0 - 0.25 * down) * (1.0 - 0.70 * pow(neck, 1.85));
     float depth2 = (1.0 - y * y) * width * width - d.x * d.x;
 
     // The gradient of squared depth gives both pixel coverage and the normal, even in a slosh.
@@ -62,43 +62,63 @@ vec3 blood(vec2 D) {
     float edge = depth2 / max(length(slope), 0.00001);
     float cover = smoothstep(-0.65, 0.65, edge);
     if (cover <= 0.0) discard;
+
+    // Fully opaque blood behind the readout needs neither refraction nor lighting.
+    float core = dot(d * d, vec2(0.82, 1.85));
+    const vec3 venous = vec3(52, 7, 15) / 255.0;
+    if (core <= 0.34 && cover == 1.0) return venous;
     float z = sqrt(max(depth2, 0.0));
     float pixels = shape.z * u_ppp;
-    vec3 n = normalize(vec3(-0.5 * pixels * slope, z));
+
+    // Depth bends the broad folds. Their finer filaments also ripple the clearcoat.
+    float drift = heat * sin(0.85 * t + seed);
+    float fold = sin(dot(d, vec2(7.5, -4.5)) + 5.2 * z + seed + drift);
+    float thread = sin(dot(d, vec2(15.0, 8.0)) - 6.0 * depth2 + 2.1 * fold - drift);
+    float vein = 1.0 - smoothstep(0.0, 0.58, abs(fold + 0.67 * thread));
+    vec3 n = normalize(vec3(-0.5 * pixels * slope + 0.018 * vec2(thread, fold), z));
 
     // Twist the three streams on Main. Track colours vary the density and warmth of the red.
-    vec3 dye = linear(tint.rgb);
-    float absorption = 5.2 + 0.9 * dye.b - 1.2 * dye.r;
+    vec3 dye = tint.rgb;
+    float absorption = 5.7 + 0.45 * dye.b - 1.9 * dye.r;
     if (part0.a + part1.a + part2.a > 0.0) {
         float turn = 6.0 * z + 0.25 * sin(2.0 * t + 5.0 * y + seed);
         vec2 flow = mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * d;
         float streams = stream(part0, 0.0, flow) + stream(part1, 1.0, flow) + stream(part2, 2.0, flow);
         absorption = max(2.8, absorption - streams);
     }
-    vec3 arterial = linear(vec3(0.85, 0.075, 0.16) + vec3(0.10, 0.06, 0.10) * dye);
+
+    // Clots settle in the belly, while the thin stem and plasma veins transmit more red.
+    float sediment = smoothstep(0.10, 0.88, d.y);
     float thickness = z * smoothstep(0.0, 0.65, z);
-    float through = exp(-thickness * absorption);
-    vec3 v = linear(vec3(0.155, 0.016, 0.039)) + arterial * through * (1.0 + pulse * 0.18);
-    vec3 rail = linear(raw(P - n.xy * shape.z * 0.21));
-    v += rail * vec3(0.42, 0.045, 0.06) * through;
+    float through = exp(-thickness * (absorption + 1.6 * sediment + 1.4 * fold - 1.4 * neck));
+    vec3 arterial = vec3(0.54, 0.003, 0.017) + vec3(0.39, 0.007, 0.030) * dye;
+    vec3 v = linear(vec3(17, 1, 4) / 255.0) + arterial * through;
+    v += vec3(1.0, 0.024, 0.055) * (vein * (0.49 + 0.19 * pulse) + 0.44 * neck * neck);
+    v += linear(raw(P - n.xy * shape.z * 0.21)) * vec3(0.42, 0.045, 0.06) * through;
 
     // Light entering the upper left pools on the far side of the meniscus.
     float gather = max(dot(n.xy, vec2(0.60, 0.80)), 0.0);
     float pool = exp(-48.0 * (z - 0.48) * (z - 0.48));
-    v += vec3(0.69, 0.034, 0.022) * gather * gather * pool;
-    v *= 1.0 - 0.68 * exp(-95.0 * (z - 0.26) * (z - 0.26)) * (1.0 - neck);
-    // A long studio strip reflected in the wet cheek and a pin light on the neck.
-    float soft = 0.015 + 0.85 / pixels;
-    float spot = smoothstep(0.06, 0.41, -n.y) * (1.0 - smoothstep(0.40, 0.74, neck));
-    spot *= smoothstep(0.2, 0.6, -n.x) * smoothstep(0.56, 0.74, length(D));
-    float band = abs(n.z - 0.60);
-    float arc = (1.0 - smoothstep(0.038, 0.038 + soft, band)) * spot;
-    float glint = 1.0 - smoothstep(0.022, 0.05 + soft, length(d - vec2(-0.096, -0.84 * height)));
-    float fresnel = 0.028 + 0.972 * pow(1.0 - n.z, 5.0);
-    v += vec3(1.0, 0.92, 0.86) * (arc * fresnel * 23.0 + glint * 0.85);
-    v += vec3(0.14, 0.033, 0.031) * spot * exp(-32.0 * band * band);
-    v += vec3(0.15, 0.039, 0.035) * smoothstep(0.82, 0.94, n.x) * exp(-94.0 * (z - 0.35) * (z - 0.35));
-    v *= mix(0.22, 1.0, smoothstep(0.0, max(1.15, pixels * 0.033), edge));
+    v += vec3(0.62, 0.018, 0.034) * gather * gather * pool;
+
+    // A hard studio strip on the cheek, a neck pin light and a reflection opposite the key.
+    float soft = 0.008 + 0.78 / pixels;
+    float spot = smoothstep(0.10, 0.42, -n.y) * (1.0 - smoothstep(0.40, 0.72, neck));
+    spot *= smoothstep(0.24, 0.6, -n.x);
+    float band = abs(n.z - 0.57);
+    float arc = (1.0 - smoothstep(0.018, 0.018 + soft, band)) * spot;
+    float pin = 1.0 - smoothstep(0.012, 0.032 + soft, length(vec2(d.x + 0.074, d.y + 0.85 * height)));
+    v += vec3(0.12, 0.022, 0.029) * spot * exp(-44.0 * band * band);
+
+    // Keep the black lip and the red line just inside it distinct at small fader sizes.
+    float inset = edge / max(1.0, 0.055 * pixels);
+    float rim = 1.0 - smoothstep(0.06, 0.75, abs(inset - 1.28));
+    float glint = rim * smoothstep(0.75, 0.92, gather);
+    v += vec3(0.68, 0.009, 0.028) * rim;
+    v += vec3(1.0, 0.92, 0.86) * (1.25 * arc + pin + 0.62 * glint);
+    v = mix(linear(vec3(20, 1, 4) / 255.0), v, smoothstep(0.18, 1.05, inset));
+
+    v = mix(linear(venous), v, smoothstep(0.34, 0.73, core));
     return mix(raw(P), pow(clamp(v, 0.0, 1.0), vec3(1.0 / 2.2)), cover);
 }
 
