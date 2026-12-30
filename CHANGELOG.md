@@ -6,6 +6,11 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Blood theme drops now use the smoother two-octave marbled arterial shader with soft center
+  readability clamping and sharp studio clearcoat reflections.
+
 ## [0.6.1] - 2026-12-30
 
 - **Blood theme.** Pick **Blood** in Preferences → Appearance for pitch-obsidian surfaces,
