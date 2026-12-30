@@ -30,6 +30,11 @@ pub const WHATS_NEW_TITLE: &str = concat!("What's new in Bubbleton ", env!("CARG
 /// Bubbleton release notes, newest first. Keep older entries for users who skip releases.
 pub const CHANGELOG: &[(&str, &str, &str)] = &[
     (
+        "0.6.1",
+        "Blood theme",
+        "A dark obsidian and arterial crimson preset in Preferences → Appearance that replaces soap bubbles with viscous pendant blood-drop faders, radial mute splatter with rail drips, and dashed teardrop muted outlines.",
+    ),
+    (
         "0.6.0",
         "RL-Clear",
         "Speech-preserving noise reduction for microphone tracks with a single Amount control, 10 ms of latency, and no noise-learning step.",
