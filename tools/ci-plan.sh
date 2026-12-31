@@ -9,15 +9,36 @@ cd "$(dirname "$0")/.."
 repo=${GITHUB_REPOSITORY:-ehmvi/Bubbleton}
 head=${1:-HEAD}
 
-# Every job runs again when CI itself changes.
-ci=(.github/workflows/ci.yml tools/ci-plan.sh)
+# Changes to shared settings or planning invalidate all jobs. The Mac matrix and
+# the two Linux package jobs depend only on plan, never on each other's outputs.
+workflow=.github/workflows/ci.yml
+same_ci() {
+  local sha=$1 group=$2 filter before after
+  git diff --quiet "$sha" "$head" -- tools/ci-plan.sh || return 1
+  git diff --quiet "$sha" "$head" -- "$workflow" && return 0
+  # The Ubuntu image provides yq v4. Without it, run the jobs as before.
+  command -v yq >/dev/null || return 1
+  case $group in
+    mac) filter='del(.jobs.nix, .jobs.plugins)' ;;
+    linux) filter='del(.jobs.check)' ;;
+    *) return 1 ;;
+  esac
+  # Stop reusing across workflow edits if the jobs ever depend on each other.
+  filter="select(.jobs.plan != null and .jobs.check.needs == \"plan\" and
+    .jobs.nix.needs == \"plan\" and (.jobs.plugins == null or .jobs.plugins.needs == \"plan\")) | $filter"
+  before=$(git show "$sha:$workflow" | yq -e -o=json -I=0 "$filter") || return 1
+  after=$(git show "$head:$workflow" | yq -e -o=json -I=0 "$filter") || return 1
+  [[ -n $before && $before == "$after" ]]
+}
+
 # Anything new counts, so this names what the Mac tests do not read.
 mac=(. ':!.github' ':!.githooks' ':!docs' ':!*.md' ':!.gitignore'
   ':!tools/ci-plan.sh' ':!tools/test-ci-plan.sh' ':!tools/retry-mac.sh' ':!tools/package.sh'
   ':!tools/package-macos.sh' ':!tools/private-pipewire.sh' ':!tools/run-isolated.sh'
   ':!tools/fetch-test-plugins.sh')
-# The flake's fileset.
-nix=(flake.nix flake.lock Cargo.toml Cargo.lock src assets tests examples packaging)
+# The flake and the fixture job run together.
+nix=(flake.nix flake.lock Cargo.toml Cargo.lock src assets tests examples packaging
+  tools/nix-shell.sh tools/fetch-test-plugins.sh)
 # The Mac tests already build src on that system. What only Nix can break is the packaging.
 # A release changes Cargo.toml, so every version is still built.
 mac_nix=(flake.nix flake.lock Cargo.toml Cargo.lock .cargo packaging)
@@ -32,10 +53,10 @@ for sha in $PASSED; do
   known+=("$sha")
 done
 
-needed() { # name path...
-  local name=$1 sha; shift
+needed() { # group name path...
+  local group=$1 name=$2 sha; shift 2
   for sha in ${known[@]+"${known[@]}"}; do
-    if git diff --quiet "$sha" "$head" -- "$@" && git diff --quiet "$sha" "$head" -- "${ci[@]}"; then
+    if git diff --quiet "$sha" "$head" -- "$@" && same_ci "$sha" "$group"; then
       echo "$name: same files as ${sha:0:10}, which passed" >&2
       echo false
       return
@@ -44,9 +65,9 @@ needed() { # name path...
   echo "$name: needed" >&2
   echo true
 }
-mac_tests=$(needed "Mac tests" "${mac[@]}")
-mac_package=$(needed "Nix package on Mac" "${mac_nix[@]}")
-echo "linux_package=$(needed "Nix package on Linux" "${nix[@]}")"
+mac_tests=$(needed mac "Mac tests" "${mac[@]}")
+mac_package=$(needed mac "Nix package on Mac" "${mac_nix[@]}")
+echo "linux_package=$(needed linux "Nix package on Linux" "${nix[@]}")"
 echo "mac_package=$mac_package"
 if [[ $mac_tests == true || $mac_package == true ]]; then
   echo 'checks=["ubuntu-24.04","macos-15"]'
