@@ -27,7 +27,8 @@ env:
 
 jobs:
   # Mac runners are scarce and the Nix package starts from nothing each time, so both are
-  # skipped when a commit with the same files has passed. The Linux checks always run.
+  # skipped when a commit with the same files has passed. On merge, Linux tests can also
+  # reuse a successful PR run if its tested tree is identical.
   plan:
     name: Find what changed since CI last passed
     runs-on: ubuntu-24.04
@@ -35,12 +36,16 @@ jobs:
       actions: read
       contents: read
     outputs:
+      reuse: ${{ steps.reuse.outputs.reuse }}
       checks: ${{ steps.plan.outputs.checks }}
       mac_package: ${{ steps.plan.outputs.mac_package }}
       linux_package: ${{ steps.plan.outputs.linux_package }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
       - run: tools/test-ci-plan.sh
+      - run: tools/test-ci-reuse.sh
       - run: tools/test-changelog.sh
       - name: Check CHANGELOG.md against base branch
         if: github.event_name == 'pull_request'
@@ -51,8 +56,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: tools/ci-plan.sh >> "$GITHUB_OUTPUT"
+      - id: reuse
+        if: github.event_name == 'push' && steps.plan.outputs.linux_package == 'false' && steps.plan.outputs.checks == '["ubuntu-24.04"]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci-reuse.sh >> "$GITHUB_OUTPUT"
 
   check:
+    if: needs.plan.outputs.reuse != 'true'
     name: Format, lint, test (${{ matrix.os }})
     needs: plan
     strategy:
@@ -102,6 +113,20 @@ jobs:
       - name: Check plugin child X11 libraries under Xvfb
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked --test isolation a_plugin_process_has_the_x11_libraries -- --ignored
+      - name: Record the tree tested on Linux
+        id: tested
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/tested-tree"
+          echo "tree=$(cat "$RUNNER_TEMP/tested-tree")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.tested.outputs.tree
+        continue-on-error: true
+        with:
+          name: linux-tested-${{ steps.tested.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 7
+          overwrite: true
       # A Mac runner can take an hour to arrive, so one job does both Mac builds.
       # The clean copy keeps Cargo's target directory out of the Nix store.
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
