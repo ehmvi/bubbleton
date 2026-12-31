@@ -99,3 +99,7 @@ tar -xzf bubbleton-0.6.3-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 - [Platform details, file paths & Nix setup](docs/details.md)
 - [Changelog](CHANGELOG.md)
 - [Architecture & building from source](ARCHITECTURE.md)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

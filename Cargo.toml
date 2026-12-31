@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 description = "A small live mixer and plugin host for Linux and macOS"
 repository = "https://github.com/ehmvi/Bubbleton"
+license = "MIT"
 readme = "README.md"
 
 [lib]
