@@ -65,11 +65,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libjack-jackd2-dev xvfb
-      - name: Install the Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
+      - name: Install the Rust toolchain and build dependencies
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            # rustup reads rust-toolchain.toml and needs no system build packages.
+            rustup toolchain install &
+            rust=$!
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config libjack-jackd2-dev xvfb
+            wait "$rust"
+          else
+            rustup toolchain install
+          fi
       # Waiting for a second Mac is the slowest part of a release. While the version on main has
       # no tag, build its Mac archive here; release.yml publishes it for the same commit.
       # It is built before any action from outside GitHub runs in this job, so none of them can
