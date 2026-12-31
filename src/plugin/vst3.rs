@@ -1291,11 +1291,16 @@ mod tests {
         format!("{}/fixtures/plugins/{rel}", env!("CARGO_MANIFEST_DIR"))
     }
     /// True, with a note, when `fixtures/plugins` is not there (as in the Nix build sandbox): the
-    /// tests that load fixture plugins then skip themselves.
+    /// tests that load fixture plugins then skip themselves. Panics when
+    /// `BUBBLETON_REQUIRE_FIXTURES=1` so CI cannot silently skip plugin tests.
     fn no_fixtures() -> bool {
         let fx = fixture("");
         let missing = !Path::new(&fx).is_dir();
         if missing {
+            assert!(
+                std::env::var_os("BUBBLETON_REQUIRE_FIXTURES").is_none(),
+                "BUBBLETON_REQUIRE_FIXTURES is set, but {fx} is missing (run tools/fetch-test-plugins.sh)"
+            );
             eprintln!("skipped: {fx} is missing");
         }
         missing

@@ -3,12 +3,25 @@
 use std::path::PathBuf;
 
 /// The home folder: `$HOME`, else the account's home folder from the user database, else
-/// the current directory.
+/// the current directory. Under `#[cfg(test)]`, any test that did not redirect `$HOME` away from
+/// the real account home falls back to a process-private temp folder so unit tests never touch
+/// the user's real config, presets, racks, themes, or autostart entries.
 fn home() -> PathBuf {
-    match std::env::var_os("HOME") {
+    let real = passwd_home();
+    let candidate = match std::env::var_os("HOME") {
         Some(h) if !h.is_empty() => PathBuf::from(h),
-        _ => passwd_home().unwrap_or_else(|| PathBuf::from(".")),
+        _ => real.clone().unwrap_or_else(|| PathBuf::from(".")),
+    };
+    #[cfg(test)]
+    if real.as_ref().is_some_and(|r| candidate == *r) {
+        return test_home();
     }
+    candidate
+}
+
+#[cfg(test)]
+fn test_home() -> PathBuf {
+    std::env::temp_dir().join(format!("bubbleton-test-home-{}", std::process::id()))
 }
 
 /// The home folder the user database gives for this process's user.
@@ -34,7 +47,13 @@ fn passwd_home() -> Option<PathBuf> {
 /// directory specification requires.
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var).map(PathBuf::from) {
-        Some(p) if p.is_absolute() => p,
+        Some(p) if p.is_absolute() => {
+            #[cfg(test)]
+            if passwd_home().is_some_and(|r| p.starts_with(&r)) {
+                return home().join(fallback);
+            }
+            p
+        }
         _ => home().join(fallback),
     }
 }
@@ -76,7 +95,12 @@ pub fn scan_cache_file() -> PathBuf {
 /// The user's Documents folder: XDG user dir `DOCUMENTS` when configured, else `$HOME/Documents`.
 #[cfg(target_os = "linux")]
 pub fn documents_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        home().join("Documents")
+    }
     // `directories` returns None when user-dirs.dirs has no DOCUMENTS entry.
+    #[cfg(not(test))]
     directories::UserDirs::new()
         .and_then(|u| u.document_dir().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| home().join("Documents"))
@@ -112,4 +136,37 @@ pub fn ir_dir() -> PathBuf {
 #[cfg(target_os = "linux")]
 pub fn autostart_file() -> PathBuf {
     config_home().join("autostart").join("bubbleton.desktop")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_tests_never_resolve_paths_inside_real_home() {
+        let Some(real) = passwd_home() else {
+            return;
+        };
+        let all = [
+            config_dir(),
+            session_file(),
+            theme_file(),
+            scan_cache_file(),
+            documents_dir(),
+            presets_dir(),
+            racks_dir(),
+            themes_dir(),
+            ir_dir(),
+            #[cfg(target_os = "linux")]
+            autostart_file(),
+        ];
+        for p in all {
+            assert!(
+                !p.starts_with(&real),
+                "test path {} escaped into real home {}",
+                p.display(),
+                real.display()
+            );
+        }
+    }
 }

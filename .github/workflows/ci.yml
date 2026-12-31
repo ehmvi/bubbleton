@@ -39,8 +39,14 @@ jobs:
       mac_package: ${{ steps.plan.outputs.mac_package }}
       linux_package: ${{ steps.plan.outputs.linux_package }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: tools/test-ci-plan.sh
+      - run: tools/test-changelog.sh
+      - name: Check CHANGELOG.md against base branch
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          tools/check-changelog.sh "origin/${{ github.base_ref }}"
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,10 +64,10 @@ jobs:
     # 6 hours, and two hung Mac jobs once held their runners for 165 minutes.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libjack-jackd2-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libjack-jackd2-dev xvfb
       - name: Install the Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       # Waiting for a second Mac is the slowest part of a release. While the version on main has
@@ -83,7 +89,7 @@ jobs:
           # Outside target/, which rust-cache stores below.
           CARGO_TARGET_DIR: ${{ runner.temp }}/universal
         run: tools/build-macos.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.version.outputs.new == 'true'
         with:
           name: bubbleton-universal-macos
@@ -93,6 +99,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format, lint, test and rehearse a release locally
         run: tools/dev.sh check
+      - name: Check plugin child X11 libraries under Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --locked --test isolation a_plugin_process_has_the_x11_libraries -- --ignored
       # A Mac runner can take an hour to arrive, so one job does both Mac builds.
       # The clean copy keeps Cargo's target directory out of the Nix store.
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
@@ -116,7 +125,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       # path: because Nix cannot open a git repository with SHA-256 object names.
       - name: Build the flake's package
@@ -125,3 +134,12 @@ jobs:
         run: |
           test "$(result/bin/bubbleton --version)" = "bubbleton $(tools/version.sh)"
           test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
+      - name: Fetch pinned fixture plugins and run plugin tests fail-closed
+        env:
+          BUBBLETON_REQUIRE_FIXTURES: "1"
+          PIPEWIRE_REMOTE: bubbleton-ci-none
+          JACK_NO_START_SERVER: "1"
+        run: |
+          tools/fetch-test-plugins.sh
+          tools/nix-shell.sh cargo test --locked --lib plugin::vst2::tests plugin::vst3::tests plugin::scan::tests
+          tools/nix-shell.sh cargo test --locked --test scan_probe

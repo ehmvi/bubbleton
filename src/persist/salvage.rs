@@ -152,3 +152,70 @@ fn plugin(p: &mut Value) {
     }
     mend(p, &default);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeded_corruption_of_session_and_preset_never_panics() {
+        let base_session = serde_json::to_vec(&Session::default()).unwrap();
+        let base_preset = serde_json::to_vec(&Preset {
+            strips: Session::default().strips,
+            maps: Vec::new(),
+        })
+        .unwrap();
+
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for seed in 0..200u32 {
+            let src = if seed % 2 == 0 { &base_session } else { &base_preset };
+            let mut buf = src.clone();
+            match seed % 4 {
+                0 => {
+                    let cut = (next() as usize) % (buf.len() + 1);
+                    buf.truncate(cut);
+                }
+                1 => {
+                    for _ in 0..8 {
+                        let idx = (next() as usize) % buf.len();
+                        buf[idx] = (next() & 0xff) as u8;
+                    }
+                }
+                2 => {
+                    let mut v: Value = serde_json::from_slice(&buf).unwrap();
+                    if let Some(obj) = v.as_object_mut() {
+                        let keys: Vec<String> = obj.keys().cloned().collect();
+                        let key = &keys[(next() as usize) % keys.len()];
+                        obj.insert(
+                            key.clone(),
+                            match seed % 5 {
+                                0 => Value::Null,
+                                1 => json!(f64::MAX),
+                                2 => json!("corrupted"),
+                                3 => json!([null, 1, "bad", {"nested": true}]),
+                                _ => json!({"unexpected": -999999}),
+                            },
+                        );
+                    }
+                    buf = serde_json::to_vec(&v).unwrap();
+                }
+                _ => {
+                    buf = format!("{{\"strips\":[{{\"kind\":\"Bogus\",\"vol\":\"NaN\",\"sends\":[null,\"x\"],\"plugins\":[{{\"chains\":[null,{{\"vol\":\"bad\"}}]}}]}}],\"seed\":{seed}}}").into_bytes();
+                }
+            }
+            if let Some(s) = session(&buf) {
+                assert!(s.strips.iter().all(|st| st.vol.is_finite() || st.vol == DB_OFF));
+            }
+            if let Some(p) = preset(&buf) {
+                assert!(p.strips.iter().all(|st| st.vol.is_finite() || st.vol == DB_OFF));
+            }
+        }
+    }
+}

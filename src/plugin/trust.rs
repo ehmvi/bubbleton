@@ -106,5 +106,15 @@ mod tests {
         }
         // A relative plugin folder means nothing.
         assert!(!trust(&["Downloads"], &[]).allows("/Downloads/x.so"));
+        // Default empty trust denies everything.
+        assert!(!Trust::default().allows("/usr/lib/vst/Any.so"));
+        // Traversal via nested `..` or trailing slash prefix tricks never pass.
+        assert!(!t.allows("/home/u/.vst3/Sub/../../Downloads/evil.so"));
+        assert!(!t.allows("/home/u/.vst3/"));
+        assert!(!t.allows("/home/u/.vst3/."));
+        assert!(!t.allows("/usr/lib/vst-extra/Evil.so"));
+        // Exact chosen file never grants siblings or children.
+        assert!(!t.allows("/home/u/Desktop/Mine.clap/extra.so"));
+        assert!(!t.allows("/home/u/Desktop/Other.clap"));
     }
 }
