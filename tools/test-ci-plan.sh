@@ -66,3 +66,39 @@ commit tools/new.sh >/dev/null         # an unknown file counts for the Mac test
 expect "$(git rev-parse HEAD~1)" false false true
 commit .github/workflows/ci.yml >/dev/null
 expect "$(git rev-parse HEAD~1)" true true true
+
+# Two independent PRs changed different jobs. Each half of the merge already passed.
+workflow() {
+  cat > .github/workflows/ci.yml <<EOF
+name: CI
+env: {MODE: $1}
+jobs:
+  plan: {name: plan}
+  check: {name: check-$2, needs: ${5:-plan}}
+  nix: {name: nix-$3, needs: plan}
+  plugins: {name: plugins-$4, needs: plan}
+EOF
+  git add .github/workflows/ci.yml
+  git commit -qm workflow
+  git rev-parse HEAD
+}
+left=$(workflow normal 1 1 1)
+right=$(workflow normal 2 2 2)
+both=$(workflow normal 1 2 2)
+if command -v yq >/dev/null; then
+  expect "$left" true false false
+  expect "$right" false true true
+  expect "$left $right" false false false
+  workflow normal 1 2 3 >/dev/null
+  expect "$both" true false false
+  workflow normal 1 2 2 nix >/dev/null
+  expect "$both" true true true
+  workflow changed 1 2 2 >/dev/null
+  expect "$both" true true true
+fi
+# A broken parser never grants reuse across workflow changes.
+yq() { return 1; }
+export -f yq
+expect "$left $right" true true true
+commit tools/fetch-test-plugins.sh >/dev/null
+expect "$(git rev-parse HEAD~1)" true false false
