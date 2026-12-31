@@ -6,6 +6,8 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-31
+
 ### Fixed
 
 - RL-EQ uses less CPU by processing Zero-Latency, Natural Phase, and dynamic IIR bands in
