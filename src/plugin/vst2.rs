@@ -881,10 +881,18 @@ mod tests {
     );
 
     /// True, with a note, when `fixtures/plugins` is not there (as in the Nix build sandbox): the
-    /// tests that load fixture plugins then skip themselves.
+    /// tests that load fixture plugins then skip themselves. Panics when
+    /// `BUBBLETON_REQUIRE_FIXTURES=1` so CI cannot silently skip plugin tests.
     pub(super) fn no_fixtures() -> bool {
-        let missing = !cfg!(target_os = "linux") || !Path::new(FIX).is_dir();
+        if !cfg!(target_os = "linux") {
+            return true;
+        }
+        let missing = !Path::new(FIX).is_dir();
         if missing {
+            assert!(
+                std::env::var_os("BUBBLETON_REQUIRE_FIXTURES").is_none(),
+                "BUBBLETON_REQUIRE_FIXTURES is set, but {FIX} is missing (run tools/fetch-test-plugins.sh)"
+            );
             eprintln!("skipped: {FIX} is missing");
         }
         missing

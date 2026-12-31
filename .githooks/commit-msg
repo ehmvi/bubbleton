@@ -21,4 +21,17 @@ case "$desc" in *.) fail 'description ends with a full stop' ;; esac
 [ "${#first}" -le 72 ] || fail "first line is ${#first} characters, keep it at 72 or fewer"
 second=$(grep -v '^#' "$1" | sed -n 2p)
 [ -z "$second" ] || fail 'leave a blank line between the first line and the body'
+msg=$(sed -E '/^. -+ >8 -+$/,$d' "$1")
+ai='(claude|anthropic|chatgpt|openai|codex|copilot|cursor|gemini|grok|mistral|devin|(^|[^a-z])(ai|llm)([^a-z]|$))'
+for pat in \
+  '^[[:space:]]*co-authored-by[[:space:]]*:' \
+  "^[[:space:]]*[a-z-]+-(by|with)[[:space:]]*:.*$ai" \
+  "^[^a-z]*(generated|made|written|created|assisted|co-written) (with|by|using) .*$ai" \
+  '^[[:space:]]*claude-session[[:space:]]*:' \
+  'claude\.(com|ai)/(claude-)?code' \
+  '(noreply@anthropic|cursoragent@cursor)\.com'; do
+  if printf '%s\n' "$msg" | grep -iEq "$pat"; then
+    fail 'remove co-author or AI attribution from the commit message'
+  fi
+done
 exit 0

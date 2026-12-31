@@ -788,13 +788,18 @@ mod tests {
     use std::fs;
 
     /// `fixtures/plugins` of the repository, or `None` (with a note) when it is not there, as in the
-    /// Nix build sandbox.
+    /// Nix build sandbox. Panics when `BUBBLETON_REQUIRE_FIXTURES=1`.
     #[cfg(target_os = "linux")]
     fn fixtures() -> Option<PathBuf> {
         let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/plugins");
         if fx.is_dir() {
             Some(fx)
         } else {
+            assert!(
+                std::env::var_os("BUBBLETON_REQUIRE_FIXTURES").is_none(),
+                "BUBBLETON_REQUIRE_FIXTURES is set, but {} is missing (run tools/fetch-test-plugins.sh)",
+                fx.display()
+            );
             eprintln!("skipped: {} is missing", fx.display());
             None
         }

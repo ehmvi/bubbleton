@@ -5,6 +5,9 @@
 # would copy gigabytes of target/ after every build. This hands it the committed files only.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -z ${CARGO_TARGET_DIR:-} && -f "$root/.git" ]]; then
+  export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/bubbleton-target/$(basename "$root")"
+fi
 flake=$(mktemp -d)
 trap 'rm -rf "$flake"' EXIT
 git -C "$root" archive HEAD | tar -xf - -C "$flake"

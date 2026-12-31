@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # This is always main, never the code of a pull request.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Restart the job if no runner took it
         env:
           GH_TOKEN: ${{ github.token }}
