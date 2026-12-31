@@ -134,12 +134,32 @@ jobs:
         run: |
           test "$(result/bin/bubbleton --version)" = "bubbleton $(tools/version.sh)"
           test "$(result/bin/bubbleton --probe-vst3 /missing.vst3)" = '[]'
+
+  # The plugins need the Nix toolchain and libraries, but no output from the package build.
+  plugins:
+    name: Plugin fixtures (ubuntu-24.04)
+    needs: plan
+    if: needs.plan.outputs.linux_package == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: tools/nix-shell.sh {0}
+          key: ${{ hashFiles('flake.lock', 'flake.nix') }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Fetch pinned fixture plugins and run plugin tests fail-closed
         env:
           BUBBLETON_REQUIRE_FIXTURES: "1"
           PIPEWIRE_REMOTE: bubbleton-ci-none
           JACK_NO_START_SERVER: "1"
+          # These tests exercise loading and scanning. The package job checks optimized code.
+          CARGO_PROFILE_TEST_OPT_LEVEL: "0"
         run: |
           tools/fetch-test-plugins.sh
-          tools/nix-shell.sh cargo test --locked --lib -- plugin::vst2::tests plugin::vst3::tests plugin::scan::tests
-          tools/nix-shell.sh cargo test --locked --test scan_probe
+          tools/nix-shell.sh bash -ec '
+            cargo --config profile.test.package.bubbleton.opt-level=0 test --locked --lib -- plugin::vst2::tests plugin::vst3::tests plugin::scan::tests
+            cargo --config profile.test.package.bubbleton.opt-level=0 test --locked --test scan_probe
+          '
