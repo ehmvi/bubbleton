@@ -6,6 +6,12 @@ What changed in each version of Bubbleton. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- RL-EQ uses less CPU by processing Zero-Latency, Natural Phase, and dynamic IIR bands in
+  32-sample stereo chunks and skipping the IIR band loop in static Linear Phase mode (bit-exact
+  output, over 2× faster Zero-Latency EQ and ~8–10% lower mixer CPU on multi-track sessions).
+
 ## [0.6.2] - 2026-12-30
 
 ### Fixed
