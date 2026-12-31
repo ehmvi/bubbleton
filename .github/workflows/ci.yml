@@ -104,21 +104,31 @@ jobs:
           if-no-files-found: error
       # Actions from outside GitHub are pinned to a commit: a tag can be moved to other code.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
       - name: Format, lint, test and rehearse a release locally
-        run: tools/dev.sh check
+        env:
+          MAC_PACKAGE: ${{ runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true' }}
+        run: |
+          if [[ $MAC_PACKAGE == true ]]; then
+            # Overlap downloads with Cargo, without compiling two copies of Bubbleton at once.
+            mkdir "$RUNNER_TEMP/source"
+            git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
+            nix build --no-link "path:$RUNNER_TEMP/source#default.inputDerivation" &
+            prefetch=$!
+          fi
+          tools/dev.sh check
+          if [[ $MAC_PACKAGE == true ]]; then
+            wait "$prefetch" || echo "::warning::Nix prefetch failed. Retrying in the package build."
+          fi
       - name: Check plugin child X11 libraries under Xvfb
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked --test isolation a_plugin_process_has_the_x11_libraries -- --ignored
       # A Mac runner can take an hour to arrive, so one job does both Mac builds.
       # The clean copy keeps Cargo's target directory out of the Nix store.
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-        if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
       - name: Build the flake's package
         if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
-        run: |
-          mkdir "$RUNNER_TEMP/source"
-          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
-          nix build -L "path:$RUNNER_TEMP/source"
+        run: nix build -L "path:$RUNNER_TEMP/source"
       - name: Check the Mac bundle and launch its headless plugin probe
         if: runner.os == 'macOS' && needs.plan.outputs.mac_package == 'true'
         run: |
