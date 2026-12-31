@@ -141,5 +141,5 @@ jobs:
           JACK_NO_START_SERVER: "1"
         run: |
           tools/fetch-test-plugins.sh
-          tools/nix-shell.sh cargo test --locked --lib plugin::vst2::tests plugin::vst3::tests plugin::scan::tests
+          tools/nix-shell.sh cargo test --locked --lib -- plugin::vst2::tests plugin::vst3::tests plugin::scan::tests
           tools/nix-shell.sh cargo test --locked --test scan_probe
