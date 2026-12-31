@@ -71,6 +71,83 @@ impl Cascade {
         }
         x
     }
+
+    #[inline]
+    fn run_chunk_mono(&mut self, slot: usize, xs: &mut [f64]) {
+        let len = xs.len();
+        for (&c, state) in self.sections.iter().zip(&mut self.state[slot]) {
+            let [a1, a2] = c.a;
+            let [b0, b1, b2] = c.b;
+            let saved_state = *state;
+            let mut saved_in = [0.0f64; CHUNK];
+            saved_in[..len].copy_from_slice(xs);
+            let [mut z0, mut z1] = state.0;
+            let mut guard = 0.0f64;
+            for v in xs.iter_mut() {
+                let x = *v;
+                let y = b0 * x + z0;
+                z0 = b1 * x - a1 * y + z1;
+                z1 = b2 * x - a2 * y;
+                guard += y;
+                *v = y;
+            }
+            if guard.is_finite() && z0.is_finite() && z1.is_finite() {
+                state.0 = [z0, z1];
+            } else {
+                *state = saved_state;
+                for (dst, &x) in xs.iter_mut().zip(&saved_in[..len]) {
+                    *dst = state.run(c, x);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn run_chunk_stereo(&mut self, xl: &mut [f64], xr: &mut [f64]) {
+        let len = xl.len();
+        let (sl_arr, sr_arr) = self.state.split_at_mut(1);
+        let sl_slice = &mut sl_arr[0];
+        let sr_slice = &mut sr_arr[0];
+        for ((&c, sl), sr) in self.sections.iter().zip(sl_slice.iter_mut()).zip(sr_slice.iter_mut()) {
+            let [a1, a2] = c.a;
+            let [b0, b1, b2] = c.b;
+            let saved_sl = *sl;
+            let saved_sr = *sr;
+            let mut saved_l = [0.0f64; CHUNK];
+            let mut saved_r = [0.0f64; CHUNK];
+            saved_l[..len].copy_from_slice(xl);
+            saved_r[..len].copy_from_slice(xr);
+            let [mut z0l, mut z1l] = sl.0;
+            let [mut z0r, mut z1r] = sr.0;
+            let mut guard = 0.0f64;
+            for (vl, vr) in xl.iter_mut().zip(xr.iter_mut()) {
+                let il = *vl;
+                let ir = *vr;
+                let yl = b0 * il + z0l;
+                let yr = b0 * ir + z0r;
+                z0l = b1 * il - a1 * yl + z1l;
+                z1l = b2 * il - a2 * yl;
+                z0r = b1 * ir - a1 * yr + z1r;
+                z1r = b2 * ir - a2 * yr;
+                guard += yl + yr;
+                *vl = yl;
+                *vr = yr;
+            }
+            if guard.is_finite() && z0l.is_finite() && z1l.is_finite() && z0r.is_finite() && z1r.is_finite() {
+                sl.0 = [z0l, z1l];
+                sr.0 = [z0r, z1r];
+            } else {
+                *sl = saved_sl;
+                *sr = saved_sr;
+                for (dst, &x) in xl.iter_mut().zip(&saved_l[..len]) {
+                    *dst = sl.run(c, x);
+                }
+                for (dst, &x) in xr.iter_mut().zip(&saved_r[..len]) {
+                    *dst = sr.run(c, x);
+                }
+            }
+        }
+    }
 }
 
 fn output(settings: &Settings) -> Frame {
@@ -95,6 +172,8 @@ pub struct Prepared {
     linear: Option<Linear>,
     delay: Vec<Frame>,
     pos: usize,
+    has_dynamic: bool,
+    has_spectral: bool,
 }
 
 impl Prepared {
@@ -151,6 +230,8 @@ impl Prepared {
             pos: 0,
             controls: settings.bands.iter().map(|b| Control::new(b, sr)).collect(),
             listen: settings.bands.iter().position(|b| b.on && b.solo),
+            has_dynamic: settings.bands.iter().any(|b| b.on && b.is_dynamic()),
+            has_spectral: settings.bands.iter().any(|b| b.on && b.is_dynamic() && b.spectral),
             settings,
             sr,
             alpha,
@@ -335,7 +416,20 @@ impl Engine {
     pub fn process_with_sidechain(&mut self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
         let n = l.len().min(r.len());
         let (l, r) = (&mut l[..n], &mut r[..n]);
+
+        if self.plan.linear.is_none()
+            && self.plan.hq.is_none()
+            && self.plan.listen.is_none()
+            && !self.plan.settings.bypass
+            && self.plan.delay.is_empty()
+            && !self.plan.has_spectral
+        {
+            self.process_chunked_iir(l, r, sc);
+            return;
+        }
+
         let mut linear = [[0.; 2]; BLOCK];
+        let run_filter = self.plan.linear.is_none() || self.plan.has_dynamic;
         for i in 0..n {
             // Linear Phase depends on the input alone, so it can run ahead of the control clock.
             if i % BLOCK == 0
@@ -359,7 +453,7 @@ impl Engine {
             } else {
                 dry
             };
-            let mut y = self.filter(input, sc);
+            let mut y = if run_filter { self.filter(input, sc) } else { input };
             if let Some(hq) = &mut self.plan.hq {
                 y = hq.process(&self.plan.settings, y, sc);
             }
@@ -378,6 +472,116 @@ impl Engine {
             }
             *left = clean(y[0] as f32);
             *right = clean(y[1] as f32);
+        }
+    }
+
+    /// Chunked register-resident IIR path for ZeroLatency and NaturalPhase (static & dynamic IIR).
+    fn process_chunked_iir(&mut self, l: &mut [f32], r: &mut [f32], sc: Option<(&[f32], &[f32])>) {
+        let n = l.len();
+        let mut xl_buf = [0.0f64; CHUNK];
+        let mut xr_buf = [0.0f64; CHUNK];
+        let mut in_l_buf = [0.0f64; CHUNK];
+        let mut in_r_buf = [0.0f64; CHUNK];
+        let has_dynamic = self.plan.has_dynamic;
+        let mut i = 0;
+        while i < n {
+            if self.phase == 0 {
+                self.update();
+            }
+            let len = (CHUNK - self.phase).min(n - i);
+            self.phase = (self.phase + len) % CHUNK;
+            let xl = &mut xl_buf[..len];
+            let xr = &mut xr_buf[..len];
+            for k in 0..len {
+                xl[k] = clean(l[i + k]) as f64;
+                xr[k] = clean(r[i + k]) as f64;
+            }
+            if has_dynamic {
+                in_l_buf[..len].copy_from_slice(xl);
+                in_r_buf[..len].copy_from_slice(xr);
+            }
+            let mut ms = false;
+            for ((b, state), c) in self
+                .plan
+                .settings
+                .bands
+                .iter()
+                .zip(&mut self.bands)
+                .zip(&self.plan.controls)
+            {
+                if !b.on {
+                    continue;
+                }
+                if b.is_dynamic() {
+                    if b.external
+                        && let Some((sc_l, sc_r)) = sc
+                    {
+                        for k in 0..len {
+                            let key = match (sc_l.get(i + k), sc_r.get(i + k)) {
+                                (Some(&sl), Some(&sr)) => (clean(sl) as f64 + clean(sr) as f64) * 0.5,
+                                _ => pick(b.place, [in_l_buf[k], in_r_buf[k]]),
+                            };
+                            let y = state.detector.run(c, key);
+                            state.env.feed(c.times, y);
+                        }
+                    } else {
+                        for k in 0..len {
+                            let key = pick(b.place, [in_l_buf[k], in_r_buf[k]]);
+                            let y = state.detector.run(c, key);
+                            state.env.feed(c.times, y);
+                        }
+                    }
+                }
+                let next = matches!(b.place, Place::Mid | Place::Side);
+                if ms != next {
+                    let scale = if next { 0.5 } else { 1.0 };
+                    for k in 0..len {
+                        let a = xl[k];
+                        let d = xr[k];
+                        xl[k] = (a + d) * scale;
+                        xr[k] = (a - d) * scale;
+                    }
+                    ms = next;
+                }
+                match b.place {
+                    Place::Stereo => state.cascade.run_chunk_stereo(xl, xr),
+                    Place::Left | Place::Mid => state.cascade.run_chunk_mono(0, xl),
+                    Place::Right | Place::Side => state.cascade.run_chunk_mono(1, xr),
+                }
+            }
+            if ms {
+                for k in 0..len {
+                    let a = xl[k];
+                    let d = xr[k];
+                    xl[k] = a + d;
+                    xr[k] = a - d;
+                }
+            }
+            if self.gain == self.plan.output {
+                let [g0, g1] = self.gain;
+                if g0 == 1.0 && g1 == 1.0 {
+                    for k in 0..len {
+                        l[i + k] = clean(xl[k] as f32);
+                        r[i + k] = clean(xr[k] as f32);
+                    }
+                } else {
+                    for k in 0..len {
+                        l[i + k] = clean((xl[k] * g0) as f32);
+                        r[i + k] = clean((xr[k] * g1) as f32);
+                    }
+                }
+            } else {
+                let [t0, t1] = self.plan.output;
+                let [mut g0, mut g1] = self.gain;
+                for k in 0..len {
+                    g0 += (t0 - g0) * 0.002;
+                    g1 += (t1 - g1) * 0.002;
+                    l[i + k] = clean((xl[k] * g0) as f32);
+                    r[i + k] = clean((xr[k] * g1) as f32);
+                }
+                self.gain = [g0, g1];
+            }
+            i += len;
         }
     }
 }
@@ -578,5 +782,132 @@ mod tests {
         Engine::new(plan(Place::Stereo, 6.)).process(&mut b, &mut [0.; 5]);
         assert_eq!(a, b);
         assert_eq!(a[..3], [0.; 3]);
+    }
+
+    #[test]
+    fn chunked_iir_matches_scalar_reference_bit_for_bit() {
+        let s = Settings {
+            bands: vec![
+                Band {
+                    f: Filter {
+                        shape: Shape::LowCut,
+                        hz: 75.,
+                        slope: 12.,
+                        q: 1.,
+                        gain: 0.,
+                    },
+                    place: Place::Stereo,
+                    ..Band::default()
+                },
+                Band {
+                    f: Filter {
+                        shape: Shape::Bell,
+                        hz: 1200.,
+                        gain: 4.5,
+                        q: 1.4,
+                        ..Filter::default()
+                    },
+                    place: Place::Mid,
+                    ..Band::default()
+                },
+                Band {
+                    f: Filter {
+                        shape: Shape::HighShelf,
+                        hz: 6000.,
+                        gain: -3.0,
+                        q: 0.9,
+                        ..Filter::default()
+                    },
+                    place: Place::Side,
+                    ..Band::default()
+                },
+                Band {
+                    f: Filter {
+                        shape: Shape::Bell,
+                        hz: 3200.,
+                        gain: 2.0,
+                        q: 1.8,
+                        ..Filter::default()
+                    },
+                    place: Place::Left,
+                    dynamic: true,
+                    range: -6.0,
+                    threshold: -18.0,
+                    auto: false,
+                    external: true,
+                    ..Band::default()
+                },
+                Band {
+                    f: Filter {
+                        shape: Shape::Notch,
+                        hz: 440.,
+                        q: 4.0,
+                        ..Filter::default()
+                    },
+                    place: Place::Right,
+                    ..Band::default()
+                },
+            ],
+            output: 1.5,
+            pan: -0.2,
+            ..Settings::default()
+        };
+
+        let mut fast = Engine::new(Prepared::new(s.clone(), 48000.));
+        // Force scalar reference path by giving Prepared a 0-effect dummy delay?
+        // Instead drive the scalar filter() directly with identical phase & gain rules.
+        let mut ref_eng = Engine::new(Prepared::new(s, 48000.));
+
+        let total = 257usize;
+        let mut src_l = vec![0.0f32; total];
+        let mut src_r = vec![0.0f32; total];
+        let mut sc_l = vec![0.0f32; total];
+        let mut sc_r = vec![0.0f32; total];
+        for i in 0..total {
+            let t = i as f32 / 48000.;
+            src_l[i] =
+                0.4 * (t * 440. * std::f32::consts::TAU).sin() + 0.25 * (t * 3200. * std::f32::consts::TAU).sin();
+            src_r[i] =
+                0.35 * (t * 660. * std::f32::consts::TAU).sin() - 0.2 * (t * 6000. * std::f32::consts::TAU).sin();
+            sc_l[i] = 0.5 * (t * 3200. * std::f32::consts::TAU).sin();
+            sc_r[i] = 0.5 * (t * 3200. * std::f32::consts::TAU).cos();
+        }
+        src_l[41] = f32::NAN;
+        src_r[99] = f32::INFINITY;
+
+        let mut fast_l = src_l.clone();
+        let mut fast_r = src_r.clone();
+        let mut ref_l = src_l.clone();
+        let mut ref_r = src_r.clone();
+
+        // Feed irregular block sizes across chunk boundaries.
+        let mut pos = 0;
+        for blk in [1, 7, 17, 31, 32, 33, 64, 72] {
+            let end = (pos + blk).min(total);
+            fast.process_with_sidechain(
+                &mut fast_l[pos..end],
+                &mut fast_r[pos..end],
+                Some((&sc_l[pos..end], &sc_r[pos..end])),
+            );
+            for i in pos..end {
+                let sc = Some((clean(sc_l[i]) as f64 + clean(sc_r[i]) as f64) * 0.5);
+                let dry = [clean(ref_l[i]) as f64, clean(ref_r[i]) as f64];
+                if ref_eng.phase == 0 {
+                    ref_eng.update();
+                }
+                ref_eng.phase = (ref_eng.phase + 1) % CHUNK;
+                let mut y = ref_eng.filter(dry, sc);
+                for (c, v) in y.iter_mut().enumerate() {
+                    ref_eng.gain[c] += (ref_eng.plan.output[c] - ref_eng.gain[c]) * 0.002;
+                    *v *= ref_eng.gain[c];
+                }
+                ref_l[i] = clean(y[0] as f32);
+                ref_r[i] = clean(y[1] as f32);
+            }
+            pos = end;
+        }
+        assert_eq!(pos, total);
+        assert_eq!(fast_l, ref_l);
+        assert_eq!(fast_r, ref_r);
     }
 }
