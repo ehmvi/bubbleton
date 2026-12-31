@@ -27,6 +27,28 @@ expect() { # passed commits, Linux package, Mac package, Mac job
     exit 1
   fi
 }
+mkdir -p src/audio src/plugin/isolated tests
+printf '%s\n' '#[cfg(target_os = "linux")]' 'mod jack;' > src/audio/mod.rs
+printf '%s\n' '#[cfg(target_os = "linux")]' 'pub mod isolated;' \
+  '#[cfg_attr(target_os = "macos", path = "editor_macos.rs")]' 'pub mod editor;' > src/plugin/mod.rs
+printf '%s\n' '//! The fixture' '#![cfg(target_os = "linux")]' > tests/isolation.rs
+start=$(commit src/audio/jack.rs src/plugin/isolated/rt.rs src/plugin/editor.rs tests/isolation.rs)
+commit src/audio/jack.rs src/plugin/isolated/rt.rs src/plugin/editor.rs tests/isolation.rs >/dev/null
+expect "$start" true false false
+commit src/plugin/editor_macos.rs >/dev/null
+expect "$start" true false true
+echo 'mod jack;' > src/audio/mod.rs
+echo 'pub mod editor;' > src/plugin/mod.rs
+echo 'mod common;' > tests/isolation.rs
+shared=$(commit src/main.rs)
+expect "$start" true false true
+commit src/audio/jack.rs >/dev/null
+expect "$shared" true false true
+commit tests/isolation.rs >/dev/null
+expect "$(git rev-parse HEAD~1)" true false true
+commit src/plugin/editor.rs >/dev/null
+expect "$(git rev-parse HEAD~1)" true false true
+
 base=$(commit src/main.rs Cargo.toml README.md .github/workflows/ci.yml)
 expect "" true true true               # nothing is known to have passed
 expect "0123456789abcdef" true true true # nor can that commit be found
