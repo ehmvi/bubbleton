@@ -18,7 +18,20 @@ export PIPEWIRE_REMOTE=bubbleton-dev-none JACK_NO_START_SERVER=1
 if [[ $1 == check ]]; then
   cargo fmt --check
   cargo clippy --all-targets --locked -- -D warnings
-  cargo test --locked
+  if [[ ${RUNNER_OS:-} == Linux && ${GITHUB_ACTIONS:-} == true ]]; then
+    # Build once before splitting the suites so Cargo's target lock never serializes them.
+    # Linux isolation tests spend much of their time waiting for plugin fault recovery.
+    cargo test --locked --no-run
+    cargo test --locked --lib &
+    lib=$!
+    status=0
+    cargo test --locked --bins --test '*' || status=$?
+    wait "$lib" || status=$?
+    if (( status )); then exit "$status"; fi
+    cargo test --locked --doc
+  else
+    cargo test --locked
+  fi
   tools/test-changelog.sh
   tools/check-changelog.sh
   tools/test-release.sh
