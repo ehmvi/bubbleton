@@ -18,6 +18,7 @@ for n in 16 22 24 32 48 64 128 256; do
 done
 install -Dm644 README.md "$D/share/doc/bubbleton/README.md"
 install -Dm644 CHANGELOG.md "$D/share/doc/bubbleton/CHANGELOG.md"
+install -Dm644 LICENSE "$D/share/doc/bubbleton/LICENSE"
 install -Dm644 docs/details.md "$D/share/doc/bubbleton/docs/details.md"
 install -Dm644 assets/fonts/LICENSE.md "$D/share/doc/bubbleton/SourceSans3-LICENSE.md"
 install -Dm644 assets/RNNOISE-LICENSE.txt "$D/share/doc/bubbleton/RNNOISE-LICENSE.txt"

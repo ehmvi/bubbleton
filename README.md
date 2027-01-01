@@ -102,4 +102,4 @@ tar -xzf bubbleton-0.6.3-x86_64-linux.tar.gz -C ~/.local --strip-components=1
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 — see [LICENSE](LICENSE).

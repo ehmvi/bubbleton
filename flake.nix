@@ -25,7 +25,7 @@
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions (
-                [ ./Cargo.toml ./Cargo.lock ./src ./assets ./tests ./examples ]
+                [ ./Cargo.toml ./Cargo.lock ./LICENSE ./src ./assets ./tests ./examples ]
                 ++ lib.optionals linux [ ./packaging/bubbleton.desktop ./packaging/icons ]
                 ++ lib.optionals darwin [ ./.cargo/config.toml ./packaging ]
               );
@@ -44,6 +44,7 @@
 
             postInstall = if linux then ''
               install -Dm644 packaging/bubbleton.desktop $out/share/applications/bubbleton.desktop
+              install -Dm644 LICENSE $out/share/doc/bubbleton/LICENSE
               install -Dm644 assets/fonts/LICENSE.md $out/share/doc/bubbleton/SourceSans3-LICENSE.md
               install -Dm644 assets/RNNOISE-LICENSE.txt $out/share/doc/bubbleton/RNNOISE-LICENSE.txt
               for n in 16 22 24 32 48 64 128 256; do
@@ -62,6 +63,7 @@
               rcodesign sign "$out/Applications/Bubbleton.app"
             '';
 
+            meta.license = lib.licenses.agpl3Only;
             meta.mainProgram = "bubbleton";
             meta.platforms = systems;
           };

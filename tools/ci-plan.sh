@@ -37,11 +37,11 @@ mac=(. ':!.github' ':!.githooks' ':!docs' ':!*.md' ':!.gitignore'
   ':!tools/package-macos.sh' ':!tools/private-pipewire.sh' ':!tools/run-isolated.sh'
   ':!tools/fetch-test-plugins.sh')
 # The flake and the fixture job run together.
-nix=(flake.nix flake.lock Cargo.toml Cargo.lock src assets tests examples packaging
+nix=(flake.nix flake.lock Cargo.toml Cargo.lock LICENSE src assets tests examples packaging
   tools/nix-shell.sh tools/fetch-test-plugins.sh)
 # The Mac tests already build src on that system. What only Nix can break is the packaging.
 # A release changes Cargo.toml, so every version is still built.
-mac_nix=(flake.nix flake.lock Cargo.toml Cargo.lock .cargo packaging)
+mac_nix=(flake.nix flake.lock Cargo.toml Cargo.lock LICENSE .cargo packaging)
 
 # Only exclude modules whose platform guards are still present. The parent
 # modules themselves always count, so changing a guard triggers a fresh Mac run.
